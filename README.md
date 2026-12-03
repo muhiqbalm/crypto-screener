@@ -22,11 +22,14 @@ pytest
 
 ## Deployment
 
-Production runs natively under PM2 on the VPS (`bmtm-api`, plus
-`bmtm-lab-worker` from `ecosystem.lab.config.js`). `./deploy.sh` does
-`git pull`, installs `requirements.txt` into `.venv`, restarts `bmtm-api` and
-checks `/api/v1/health`. CI/CD (`.github/workflows/deploy.yml`) calls it on
-every push to `main`.
+Production runs natively under PM2 on the VPS as user `bmtm`, with every path
+under `BMTM_HOME` (default `/srv/bmtm`; see `src/config/paths.py`). The three apps
+(`bmtm-api`, `bmtm-lab-worker`, `bmtm-web`) are defined in `ecosystem.config.js`
+(`ecosystem.api/lab/web.config.js`). Deploys go through `ops/bmtm-deploy.sh`
+(installed as `~/bin/bmtm-deploy`, run as `bmtm`). The move from root is described in
+[docs/ops/migrasi-user-bmtm.md](docs/ops/migrasi-user-bmtm.md) (`ops/migrate-to-user.sh`).
+The older `./deploy.sh` (`git pull`, pip install, restart `bmtm-api`, health check) is
+still called by `.github/workflows/deploy.yml`.
 
 A `Dockerfile` / `docker-compose.yml` are also kept for container builds.
 

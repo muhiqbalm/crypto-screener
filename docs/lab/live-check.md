@@ -15,7 +15,7 @@ only outward effect is one in-web notification per failed live order (below).
 |---|---|---|
 | Lab template + engine | entries / exits with side, bar and price | engine child, cached Binance USD-M data, three variants (below) |
 | nginx access log (`/var/log/nginx/access.log*`, .gz included) | `POST /webhook/tradingview` from non-local IPs: time, status, TradingView UA or not, masked IP | read-only; loopback, private and the server's own IPs (`hostname -I`) are local |
-| App log (PM2 `bmtm-api-out/error*.log*`, `/root/bmtm_webhook_evidence*.log`) | "Request completed" status + duration, "Order placed" (buy/sell), "Order execution failed" reason, duplicates, symbol | read-only, sanitised |
+| App log (PM2 `bmtm-api-out/error*.log*`, `$BMTM_HOME/bmtm_webhook_evidence*.log`) | "Request completed" status + duration, "Order placed" (buy/sell), "Order execution failed" reason, duplicates, symbol | read-only, sanitised |
 | `bmtm_trading.db` `trade_logs` | action, side, status, fill price/qty, error text (sanitised) | `mode=ro` + `query_only`; no user id, passphrase or order id selected |
 
 Facts from logs are stored in `livecheck_evidence` (hash of the line, never the line), so
