@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from src.config import paths
+
 from src.lab.templates import TEMPLATES
 
 COSTS = {"commission_pct": 0.05, "slippage_pct": 0.05, "funding": True}
 
 
 def _engine_with_families():
-    eng = Path(os.environ.get("LAB_ENGINE_PATH", "/root/bmtm-v2"))
+    eng = Path(os.environ.get("LAB_ENGINE_PATH") or paths.lab_engine_dir())
     cfg_py = eng / "backtest_engine" / "config" / "strategy_config.py"
     if not cfg_py.exists() or "strategy_family" not in cfg_py.read_text():
         pytest.skip("engine without strategy families")

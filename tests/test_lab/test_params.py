@@ -3,10 +3,12 @@ from pathlib import Path
 
 import pytest
 
+from src.config import paths
+
 from src.lab.templates import TEMPLATES
 from src.lab.templates import rosyade_family as T
 
-ENGINE = Path(os.environ.get("LAB_ENGINE_PATH", "/root/bmtm-v2"))
+ENGINE = Path(os.environ.get("LAB_ENGINE_PATH") or paths.lab_engine_dir())
 PRESET = ENGINE / "backtest_engine/config/presets/eth_4h_rosyade.yaml"
 
 

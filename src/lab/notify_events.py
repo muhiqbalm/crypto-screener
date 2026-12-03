@@ -4,7 +4,7 @@ one hook point with a single additive line and never raises:
   job_finished      src/lab/queue.py finish() / reap()   (run: backtest / validate / optimize, whole scans)
   paper_position    src/lab/paper.py open_position() / close_position()   (preset paper watches)
   ledger_verdicts   src/lab/ledger/jobs.py execute_cycle()   (after scoring)
-  deploy_log_scan   src/lab/weekly/schedule.py tick()   (worker scheduler; /var/log/bmtm-deploy.log)
+  deploy_log_scan   src/lab/weekly/schedule.py tick()   (worker scheduler; $BMTM_HOME/logs/bmtm-deploy.log)
   report_ready      src/lab/weekly/schedule.py snapshot_week()   (weekly snapshot frozen)
   livecheck_alarms  src/lab/livecheck/jobs.py execute_cycle()   (failed live order: sticky until "Sudah dicek")
 
@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..config import paths
 from .notify import notify
 
 log = logging.getLogger("lab.notify")
@@ -48,7 +49,6 @@ WIB = timezone(timedelta(hours=7))
 MINUS = "−"
 PAPER_NOTE = "simulasi, bukan order sungguhan"
 STRONG = ("terbukti", "negatif")
-DEPLOY_LOG = "/var/log/bmtm-deploy.log"
 DEPLOY_RE = re.compile(r"\b(backend|frontend) live @ ([0-9a-f]{6,40})|GAGAL:")   # bmtm-deploy.sh: die() = "GAGAL: ..."
 _SECRET_RE = re.compile(r"(?i)(pass(phrase|word)?|secret|token|api[_-]?key|authorization)\s*[=:]\s*\S+")
 
@@ -426,7 +426,8 @@ KV_DEPLOY = "notify_deploy_offset"
 
 
 def deploy_log_path() -> str:
-    return os.environ.get("LAB_DEPLOY_LOG_PATH", DEPLOY_LOG)
+    """LAB_DEPLOY_LOG_PATH, else $BMTM_HOME/logs/bmtm-deploy.log (src/config/paths.py)."""
+    return os.environ.get("LAB_DEPLOY_LOG_PATH") or paths.deploy_log()
 
 
 def redact(line: str) -> str:

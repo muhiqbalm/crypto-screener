@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from ...config import paths
 from ..settings import REPO_ROOT, _read_dotenv
 
 SCHEMA = """
@@ -56,8 +57,8 @@ def ensure_schema(conn) -> None:
 
 
 DEFAULT_NGINX_GLOB = "/var/log/nginx/access.log*"
-DEFAULT_APP_GLOBS = ("/root/.pm2/logs/bmtm-api-out*.log*", "/root/.pm2/logs/bmtm-api-error*.log*",
-                     "/root/bmtm_webhook_evidence*.log")
+# App log default: bmtm-api PM2 logs under $BMTM_HOME/.pm2/logs (+ $PM2_HOME, the
+# running user's ~/.pm2) and the evidence extracts; see src/config/paths.py.
 
 
 @dataclass(frozen=True)
@@ -70,7 +71,7 @@ class LiveCheckSettings:
     short_history_days: int = 60          # warm-up variant starts this many days before ``since``
     price_bps: float = 30.0               # |fill - expected| above this -> harga beda
     nginx_glob: str = DEFAULT_NGINX_GLOB
-    app_globs: tuple = DEFAULT_APP_GLOBS
+    app_globs: tuple = field(default_factory=paths.livecheck_app_globs)
     local_ips: tuple = ()                 # extra "local" IPs (the server's own public IP is auto-detected)
     webhook_path: str = "/webhook/tradingview"
     delay_s: int = 120                    # run this long after a 4H close (data + alerts settled)

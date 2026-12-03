@@ -133,11 +133,11 @@ class TestScreenerErrorLeakage:
         app = create_app()
         app.state.settings = Settings(symbols="BTC/USDT:USDT", require_api_key=False)
         cache = MagicMock()
-        cache.get.side_effect = RuntimeError("secret internal path /root/crypto-screener/.env")
+        cache.get.side_effect = RuntimeError("secret internal path /srv/bmtm/crypto-screener/.env")
         app.state.cache_manager = cache
         app.state.data_processor = MagicMock()
         app.state.response_builder = MagicMock()
         client = TestClient(app, raise_server_exceptions=False)
         r = client.get("/api/v1/screener/summary")
         assert r.status_code == 500
-        assert "/root" not in r.text and "secret" not in r.text
+        assert "/srv/bmtm" not in r.text and "secret" not in r.text

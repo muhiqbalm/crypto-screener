@@ -194,7 +194,7 @@ def test_ledger_cycle_calls_the_hook(conn, monkeypatch):
 
 DEPLOY_LINES = [
     "[2026-11-11T15:25:00Z] andra deploy be release/x @ 7ad7731 (msg)",
-    "[2026-11-11T15:27:06Z] backend live @ 7ad7731; health 200. backup /root/backups/deploy-be-1",
+    "[2026-11-11T15:27:06Z] backend live @ 7ad7731; health 200. backup /srv/bmtm/backups/deploy-be-1",
 ]
 
 
@@ -268,8 +268,8 @@ def test_weekly_build_sections(conn, tmp_path):
     dlog.write_text("[2026-11-08T23:00:00Z] backend live @ 0000000\n" + "\n".join(DEPLOY_LINES) + "\n"
                     "[2026-11-11T16:10:00Z] GAGAL: backend hanya boleh di menit :15-:44 UTC\n")
     blog = tmp_path / "backup.log"
-    blog.write_text("2026-11-10T07:36:33Z ok /root/backups/daily/bmtm-20261110.tar.gz (56K)\n"
-                    "2026-11-11T02:30:01Z ok /root/backups/daily/bmtm-20261111.tar.gz (64K)\n")
+    blog.write_text("2026-11-10T07:36:33Z ok /srv/bmtm/backups/daily/bmtm-20261110.tar.gz (56K)\n"
+                    "2026-11-11T02:30:01Z ok /srv/bmtm/backups/daily/bmtm-20261111.tar.gz (64K)\n")
     pm2 = json.dumps([{"name": "bmtm-api", "pm2_env": {"status": "online", "restart_time": 1, "pm_uptime": 1.79e12,
                                                          "SECRET_KEY": "must-not-leak"}}]).encode()
     rep = build.build(conn, WEEK, tdb, now=NOW, deploy_log=str(dlog), backup_log=str(blog), pm2_runner=lambda: pm2)

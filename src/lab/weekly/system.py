@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ...config import paths
 from ..notify_events import deploy_log_path, redact
 
-BACKUP_LOG = "/var/log/bmtm-backup.log"
 MAX_READ = 512 * 1024
 LINE_TS = re.compile(r"^\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 _LIVE = re.compile(r"\b(backend|frontend) live @ ([0-9a-f]{6,40})")
@@ -28,7 +28,8 @@ _START = re.compile(r"\bdeploy (be|fe) (\S+) @ ([0-9a-f]{6,40})")
 
 
 def backup_log_path() -> str:
-    return os.environ.get("LAB_BACKUP_LOG_PATH", BACKUP_LOG)
+    """LAB_BACKUP_LOG_PATH, else $BMTM_HOME/logs/bmtm-backup.log (src/config/paths.py)."""
+    return os.environ.get("LAB_BACKUP_LOG_PATH") or paths.backup_log()
 
 
 def _tail_lines(path: str) -> Optional[list[str]]:

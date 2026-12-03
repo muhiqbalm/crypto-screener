@@ -13,9 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from src.config import paths
+
 
 def _engine():
-    eng = Path(os.environ.get("LAB_ENGINE_PATH", "/root/bmtm-v2"))
+    eng = Path(os.environ.get("LAB_ENGINE_PATH") or paths.lab_engine_dir())
     if not (eng / "backtest_engine" / "engine" / "backtest_loop.py").exists():
         pytest.skip("engine not available")
     for m in ("loguru", "pyarrow"):

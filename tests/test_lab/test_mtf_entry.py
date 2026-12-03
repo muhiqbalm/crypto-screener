@@ -7,6 +7,8 @@ from typing import Optional
 
 import pytest
 
+from src.config import paths
+
 from src.lab import engine_adapter as ea
 from src.lab.templates import rosyade_family as T
 
@@ -57,7 +59,7 @@ def test_scaled_costs_scales_maker_fee():
 
 
 def _engine_with_mtf():
-    eng = Path(os.environ.get("LAB_ENGINE_PATH", "/root/bmtm-v2"))
+    eng = Path(os.environ.get("LAB_ENGINE_PATH") or paths.lab_engine_dir())
     if not (eng / "backtest_engine" / "strategy" / "mtf_entry.py").exists():
         pytest.skip("engine without MTF entry timing")
     pytest.importorskip("loguru")

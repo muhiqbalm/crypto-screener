@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from ..config import paths
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -117,8 +119,12 @@ def parse_timeouts(raw: str) -> dict[str, int]:
 @lru_cache(maxsize=1)
 def get_lab_settings() -> LabSettings:
     env = _read_dotenv(REPO_ROOT / ".env")
-    engine_path = _get(env, "LAB_ENGINE_PATH", "/root/bmtm-v2")
-    default_py = str(Path(engine_path) / "venv" / "bin" / "python")
+    # Defaults come from BMTM_HOME (src/config/paths.py). An explicit LAB_ENGINE_PATH
+    # keeps its old companion default: <engine>/venv/bin/python.
+    explicit_engine = _get(env, "LAB_ENGINE_PATH", "")
+    engine_path = explicit_engine or str(paths.lab_engine_dir())
+    default_py = (str(Path(explicit_engine) / "venv" / "bin" / "python") if explicit_engine
+                  else str(paths.lab_engine_python()))
     data_root = REPO_ROOT / "data" / "lab"
     return LabSettings(
         db_path=_get(env, "LAB_DB_PATH", str(data_root / "lab.db")),

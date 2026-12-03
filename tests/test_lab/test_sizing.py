@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from src.config import paths
+
 from src.lab import engine_adapter as ea
 from src.lab.templates import rosyade_family as T
 
@@ -29,7 +31,7 @@ def test_stored_params_without_sizing_keys_still_validate():
 
 
 def _engine_with_sizing():
-    eng = Path(os.environ.get("LAB_ENGINE_PATH", "/root/bmtm-v2"))
+    eng = Path(os.environ.get("LAB_ENGINE_PATH") or paths.lab_engine_dir())
     cfg_py = eng / "backtest_engine" / "config" / "strategy_config.py"
     if not cfg_py.exists() or "sizing_mode" not in cfg_py.read_text():
         pytest.skip("engine without sizing modes")
