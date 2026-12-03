@@ -1,0 +1,16 @@
+# Crontab user bmtm (menggantikan /etc/cron.d/bmtm-backup dan /etc/cron.d/bmtm-watchdog milik root).
+# Pasang sebagai bmtm:  crontab ~/crypto-screener/ops/cron/bmtm.crontab   (cutover memasangnya otomatis)
+# Cek:                  crontab -l
+# Cron tidak mengembangkan variabel, jadi path ditulis lengkap. Kalau BMTM_HOME bukan /srv/bmtm,
+# ganti semua /srv/bmtm di file ini (ops/migrate-to-user.sh melakukannya). Jam = zona waktu server.
+SHELL=/bin/bash
+BMTM_HOME=/srv/bmtm
+PM2_HOME=/srv/bmtm/.pm2
+PATH=/srv/bmtm/bin:/srv/bmtm/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# Backup harian 02:30 (DB trading + lab.db + config) dan drill restore tiap Senin 03:15.
+30 2 * * * /srv/bmtm/bin/bmtm-backup.sh >/dev/null 2>&1
+15 3 * * 1 /srv/bmtm/bin/bmtm-restore-test.sh >> /srv/bmtm/logs/bmtm-backup.log 2>&1
+
+# Watchdog tiap 2 menit: cek API, web, PM2, disk, webhook, antrean Lab; kirim Telegram kalau ada masalah.
+*/2 * * * * nice -n 10 /usr/bin/python3 /srv/bmtm/bin/bmtm-watchdog.py >> /srv/bmtm/logs/bmtm-watchdog.log 2>&1

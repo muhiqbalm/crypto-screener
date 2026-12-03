@@ -9,21 +9,37 @@
 # -> restart -> cek kesehatan -> rollback otomatis kalau gagal. Satu deploy dalam satu waktu.
 # Backend hanya boleh di menit :15-:44 UTC (jauh dari close candle 4H). Perubahan src/trading
 # (jalur trading live) ditolak kecuali --allow-trading.
+# Jalan sebagai user bmtm (bukan root, tanpa sudo), PM2 milik bmtm; semua path di bawah
+# BMTM_HOME (default /srv/bmtm). Pasang/perbarui: install -m 700 ops/bmtm-deploy.sh ~/bin/bmtm-deploy
 set -euo pipefail
 
-BASE=/root/deploy
-LOG=/var/log/bmtm-deploy.log
-BE_LIVE=/root/crypto-screener
-FE_LIVE=/root/crypto-screener-fe
-FE_BUILD=/root/fe-build
+BMTM_HOME=${BMTM_HOME:-/srv/bmtm}; BMTM_HOME=${BMTM_HOME%/}
+BMTM_USER=${BMTM_USER:-bmtm}
+BASE=$BMTM_HOME/deploy
+LOG=$BMTM_HOME/logs/bmtm-deploy.log
+BE_LIVE=$BMTM_HOME/crypto-screener
+FE_LIVE=$BMTM_HOME/crypto-screener-fe
+FE_BUILD=$BMTM_HOME/fe-build
+BACKUPS=$BMTM_HOME/backups
 BE_PY=$BE_LIVE/.venv/bin/python
 PYTOOLS=$BASE/pytools          # pytest & co (PYTHONPATH saat tes)
-LAB_ENGINE=/root/bmtm-lab-engine
+LAB_ENGINE=$BMTM_HOME/bmtm-lab-engine
+export PM2_HOME=$BMTM_HOME/.pm2
+export PATH="$BMTM_HOME/.local/bin:$PATH"   # pm2 milik user bmtm
+
+# Pengaman: bukan root, hanya user bmtm, dan hanya di BMTM_HOME miliknya sendiri.
+stop() { echo "GAGAL: $*" >&2; exit 1; }
+[ "$(id -u)" != 0 ] || stop "jangan jalankan sebagai root: login sebagai $BMTM_USER lalu jalankan bmtm-deploy"
+[ "$(id -un)" = "$BMTM_USER" ] || stop "harus dijalankan sebagai user $BMTM_USER (sekarang: $(id -un))"
+case $BMTM_HOME in /*/*) ;; *) stop "BMTM_HOME tidak valid: '$BMTM_HOME'" ;; esac
+case $BMTM_HOME in *..*) stop "BMTM_HOME tidak valid: '$BMTM_HOME'" ;; esac
+[ -d "$BMTM_HOME" ] && [ -O "$BMTM_HOME" ] || stop "$BMTM_HOME tidak ada atau bukan milik $(id -un)"
+mkdir -p "$BMTM_HOME/logs"
 declare -A URL=([be]=https://github.com/muhiqbalm/crypto-screener.git [fe]=https://github.com/muhiqbalm/crypto-screener-fe.git)
 
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
 die() { say "GAGAL: $*"; exit 1; }
-who() { echo "${SUDO_USER:-${BMTM_DEPLOYER:-$(logname 2>/dev/null || echo root)}}"; }
+who() { echo "${SUDO_USER:-${BMTM_DEPLOYER:-$(logname 2>/dev/null || id -un)}}"; }
 
 cmd=${1:-}; shift || true
 REF=main; DRY=0; ALLOW_TRADING=0
@@ -44,7 +60,7 @@ fi
 [ "$cmd" = be ] || [ "$cmd" = fe ] || { sed -n '2,11p' "$0"; exit 2; }
 
 mkdir -p $BASE/repos $BASE/state && chmod 700 $BASE
-exec 9>/run/bmtm-deploy.lock
+exec 9>"$BASE/.lock"
 flock -n 9 || die "deploy lain sedang berjalan"
 
 # 1. Ambil kode dari GitHub (clone bersih terpisah dari folder live).
@@ -56,7 +72,7 @@ SHA=$(git -C $SRC rev-parse --verify -q "origin/$REF^{commit}" || git -C $SRC re
 git -C $SRC checkout -q --detach "$SHA" && git -C $SRC clean -qfdx
 say "$(who) deploy $cmd $REF @ ${SHA:0:7} ($(git -C $SRC log -1 --format=%s "$SHA" | cut -c1-70))$([ $DRY = 1 ] && echo ' [dry-run]')"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-BK=/root/backups/deploy-$cmd-$TS
+BK=$BACKUPS/deploy-$cmd-$TS
 
 health() { for _ in $(seq 1 30); do curl -fs -m 3 -o /dev/null "$1" && return 0; sleep 1; done; return 1; }
 

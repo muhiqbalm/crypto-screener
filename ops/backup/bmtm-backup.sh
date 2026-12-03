@@ -1,5 +1,5 @@
 #!/bin/bash
-# BMTM daily backup  (install: /usr/local/bin/bmtm-backup.sh, cron 02:30 UTC)
+# BMTM daily backup  (user bmtm: ~/bin/bmtm-backup.sh, crontab bmtm 02:30, ops/cron/bmtm.crontab)
 #
 # What:   trading DB + lab DB (SQLite online-backup API, WAL-safe), .env files,
 #         nginx site, PM2 dump, crontabs  ->  one tar.gz per day.
@@ -11,25 +11,35 @@
 #     before leaving the box. Without it, nothing is uploaded (the archive
 #     contains TRADING_ENCRYPTION_KEY next to the encrypted exchange keys).
 #   - upload:     set RCLONE_REMOTE (e.g. "b2:bmtm-backups") -> rclone copy.
-# Config file: /etc/default/bmtm-backup (KEY=value, sourced).
+# Config file: $BMTM_HOME/etc/bmtm-backup.conf (KEY=value, sourced).
+# Runs as user bmtm (not root); reads and writes only under BMTM_HOME (default /srv/bmtm).
 # Read-only towards production data; never stops or restarts any service.
 set -euo pipefail
 umask 077
 
-[ -f /etc/default/bmtm-backup ] && . /etc/default/bmtm-backup
-APP=${APP:-/root/crypto-screener}
-ROOT=${BACKUP_ROOT:-/root/backups}
+BMTM_HOME=${BMTM_HOME:-/srv/bmtm}; BMTM_HOME=${BMTM_HOME%/}
+[ "$(id -u)" != 0 ] || { echo "bmtm-backup: jalankan sebagai user bmtm, bukan root" >&2; exit 1; }
+CONF=$BMTM_HOME/etc/bmtm-backup.conf
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+APP=${APP:-$BMTM_HOME/crypto-screener}
+FE=${FE:-$BMTM_HOME/crypto-screener-fe}
+ROOT=${BACKUP_ROOT:-$BMTM_HOME/backups}
 DAILY_KEEP=${DAILY_KEEP:-14}
 WEEKLY_KEEP=${WEEKLY_KEEP:-8}
-LOG=${LOG:-/var/log/bmtm-backup.log}
+LOG=${LOG:-$BMTM_HOME/logs/bmtm-backup.log}
 PY=${PY:-/usr/bin/python3}
+for p in "$APP" "$FE" "$ROOT" "$LOG"; do
+  case $p in "$BMTM_HOME"/*) ;; *) echo "bmtm-backup: $p di luar BMTM_HOME ($BMTM_HOME), berhenti" >&2; exit 1 ;; esac
+done
+mkdir -p "$(dirname "$LOG")" "$BMTM_HOME/tmp"
 AGE_RECIPIENT=${AGE_RECIPIENT:-}
 RCLONE_REMOTE=${RCLONE_REMOTE:-}
 ALERT_TELEGRAM=${ALERT_TELEGRAM:-0}
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 DAY=$(date -u +%Y%m%d)
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/bmtm-backup.XXXXXX")
+WORK=$(mktemp -d "$BMTM_HOME/tmp/bmtm-backup.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG" >&2; }
@@ -72,13 +82,13 @@ if [ -f "$LAB_DB" ]; then sqlite_backup "$LAB_DB" "$B/lab.db" || fail "lab DB ba
 
 mkdir -p "$B/config"
 cp -p "$APP/.env" "$B/config/crypto-screener.env"
-for f in /root/crypto-screener-fe/.env /root/crypto-screener-fe/.env.local; do
+for f in "$FE/.env" "$FE/.env.local"; do
   [ -f "$f" ] && cp -p "$f" "$B/config/fe$(basename "$f")"
 done
 cp -pL /etc/nginx/sites-enabled/bmtm-trade.duckdns.org "$B/config/nginx-site.conf" 2>/dev/null || true
-[ -f /root/.pm2/dump.pm2 ] && cp -p /root/.pm2/dump.pm2 "$B/config/pm2-dump.json"
-crontab -l > "$B/config/root.crontab" 2>/dev/null || true
-cp -p /etc/cron.d/bmtm-* "$B/config/" 2>/dev/null || true
+PM2_DUMP=${PM2_HOME:-$BMTM_HOME/.pm2}/dump.pm2
+[ -f "$PM2_DUMP" ] && cp -p "$PM2_DUMP" "$B/config/pm2-dump.json"
+crontab -l > "$B/config/$(id -un).crontab" 2>/dev/null || true
 [ -d "$APP/data/lab/artifacts" ] && tar -C "$APP/data/lab" -czf "$B/lab-artifacts.tar.gz" artifacts
 
 ( cd "$B" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + > SHA256SUMS )

@@ -12,10 +12,13 @@ Checks
   webhook  no 5xx / 499 (TradingView gave up) in the webhook log, last 10 min
   lab      no Lab job queued for more than 20 min
 
-Usage
+Usage (as user bmtm; crontab bmtm, ops/cron/bmtm.crontab)
   bmtm-watchdog.py            run checks, alert on changes (cron)
   bmtm-watchdog.py --status   print the checks, send nothing
   bmtm-watchdog.py --verify-telegram   check the bot token with getMe (no message)
+
+Paths come from BMTM_HOME (default /srv/bmtm). Reading the nginx webhook log needs
+user bmtm in group adm (a root step, docs/ops/migrasi-user-bmtm.md).
 """
 from __future__ import annotations
 
@@ -46,10 +49,12 @@ def _ipv4_first(*args, **kwargs):
 
 socket.getaddrinfo = _ipv4_first
 
-ENV_FILE = Path("/root/crypto-screener/.env")
-STATE_FILE = Path("/var/lib/bmtm-watchdog/state.json")
+BMTM_HOME = Path(os.environ.get("BMTM_HOME", "").strip() or "/srv/bmtm")
+ENV_FILE = BMTM_HOME / "crypto-screener" / ".env"
+STATE_FILE = BMTM_HOME / "state" / "bmtm-watchdog.json"
 WEBHOOK_LOG = Path("/var/log/nginx/webhook.log")
-LAB_DB = Path("/root/crypto-screener/data/lab/lab.db")
+LAB_DB = BMTM_HOME / "crypto-screener" / "data" / "lab" / "lab.db"
+PM2_HOME = os.environ.get("PM2_HOME") or str(BMTM_HOME / ".pm2")
 PM2_APPS = ("bmtm-api", "bmtm-web", "bmtm-lab-worker")
 REMIND_EVERY_S = 3600
 WIB = timezone(timedelta(hours=7))
@@ -94,7 +99,9 @@ def check_web() -> str | None:
 
 def check_pm2() -> str | None:
     try:
-        raw = subprocess.run(["pm2", "jlist"], capture_output=True, text=True, timeout=20).stdout
+        pm2 = shutil.which("pm2") or str(BMTM_HOME / ".local" / "bin" / "pm2")
+        raw = subprocess.run([pm2, "jlist"], capture_output=True, text=True, timeout=20,
+                             env={**os.environ, "PM2_HOME": PM2_HOME}).stdout
         procs = {p["name"]: p["pm2_env"]["status"] for p in json.loads(raw)}
     except Exception as exc:
         return f"PM2 tidak bisa dibaca ({type(exc).__name__})"
@@ -116,6 +123,8 @@ def check_webhook() -> str | None:
     try:
         with WEBHOOK_LOG.open() as f:
             lines = f.readlines()[-500:]
+    except PermissionError:
+        return f"Log webhook nginx tidak bisa dibaca ({WEBHOOK_LOG}); user bmtm perlu grup adm"
     except OSError:
         return None
     for line in lines:
@@ -185,6 +194,9 @@ def send(text: str) -> bool:
 
 
 def main() -> int:
+    if os.geteuid() == 0:
+        print("bmtm-watchdog: jalankan sebagai user bmtm, bukan root", file=sys.stderr)
+        return 1
     if "--verify-telegram" in sys.argv:
         env = read_env(("TRADING_TELEGRAM_BOT_TOKEN",))
         token = env.get("TRADING_TELEGRAM_BOT_TOKEN")
