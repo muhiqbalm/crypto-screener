@@ -1,0 +1,26 @@
+# /etc/systemd/system/pm2-bmtm.service — PM2 milik user bmtm, hidup lagi setelah reboot.
+# Isinya sama dengan hasil `pm2 startup systemd -u bmtm --hp /srv/bmtm`; ditulis langsung oleh
+# ops/migrate-to-user.sh prepare (root, sekali) supaya root tidak menjalankan CLI PM2 di folder bmtm.
+# ExecStart = `pm2 resurrect`: memulai app yang tersimpan lewat `pm2 save` (sebagai bmtm).
+[Unit]
+Description=PM2 process manager (user bmtm, BMTM)
+Documentation=https://pm2.keymetrics.io/
+After=network.target
+
+[Service]
+Type=forking
+User=bmtm
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+Environment=PATH=/srv/bmtm/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PM2_HOME=/srv/bmtm/.pm2
+PIDFile=/srv/bmtm/.pm2/pm2.pid
+Restart=on-failure
+
+ExecStart=/srv/bmtm/.local/bin/pm2 resurrect
+ExecReload=/srv/bmtm/.local/bin/pm2 reload all
+ExecStop=/srv/bmtm/.local/bin/pm2 kill
+
+[Install]
+WantedBy=multi-user.target
