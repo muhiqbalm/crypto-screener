@@ -16,6 +16,7 @@ MUTATING = ("useradd", "usermod", "passwd", "runuser", "rsync", "install", "chow
             "mv", "rm", "tar", "systemctl", "crontab", "pm2", "npm", "ln", "ionice", "tee", "sh")
 
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="a dry-run as root would read the real system")
+U = "bmtmtest"   # a user that does not exist (the suite also runs on the VPS as the real bmtm)
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def sandbox(tmp_path):
         f.write_text(f'#!/bin/bash\necho "{name} $*" >> "{calls}"\nexit 0\n')
         f.chmod(0o755)
     env = {"PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(tmp_path), "LC_ALL": "C",
-           "BMTM_HOME": str(tmp_path / "srv" / "bmtm"), "BMTM_OLD_HOME": str(old)}
+           "BMTM_USER": U, "BMTM_HOME": str(tmp_path / "srv" / U), "BMTM_OLD_HOME": str(old)}
     return tmp_path, env, calls
 
 
@@ -53,12 +54,12 @@ def migrate(*args, env):
 
 
 @pytest.mark.parametrize("cmd, expect", [
-    ("prepare", ["useradd --create-home --home-dir", "usermod -aG adm bmtm", "rsync -a --chown=bmtm:bmtm",
-                 "-m venv", "pip install", "npm install -g", "systemctl enable pm2-bmtm",
+    ("prepare", ["useradd --create-home --home-dir", f"usermod -aG adm {U}", f"rsync -a --chown={U}:{U}",
+                 "-m venv", "pip install", "npm install -g", f"systemctl enable pm2-{U}",
                  "pm2 install pm2-logrotate", "pm2 set pm2-logrotate:retain 30", "bin/bmtm-deploy"]),
     ("cutover", ["/etc/cron.d/bmtm-backup", "pm2 stop bmtm-lab-worker", "pm2 stop bmtm-api", "pm2 save",
-                 "lab.db", "bmtm_trading.db", "pm2 start", "--only bmtm-api", "crontab -u bmtm"]),
-    ("rollback", ["crontab -u bmtm", "pm2 stop bmtm-lab-worker bmtm-web bmtm-api", "pm2 start bmtm-api",
+                 "lab.db", "bmtm_trading.db", "pm2 start", "--only bmtm-api", f"crontab -u {U}"]),
+    ("rollback", [f"crontab -u {U}", "pm2 stop bmtm-lab-worker bmtm-web bmtm-api", "pm2 start bmtm-api",
                   "rsync -rlpt"]),
     ("finalize", ["pm2 delete bmtm-api bmtm-lab-worker bmtm-web", "tar -C", "rm -rf", "BMTM-SUDAH-PINDAH"]),
 ])
@@ -79,11 +80,10 @@ def test_real_run_needs_root_and_bmtm_home_must_be_bmtms(sandbox):
     r = migrate("prepare", env=env)
     assert r.returncode == 1 and "jalankan sebagai root" in r.stderr
     r = migrate("prepare", "--dry-run", env={**env, "BMTM_HOME": str(tmp / "srv" / "someone-else")})
-    assert r.returncode == 1 and "harus berakhiran /bmtm" in r.stderr
+    assert r.returncode == 1 and f"harus berakhiran /{U}" in r.stderr
     r = migrate("prepare", "--dry-run", env={**env, "BMTM_HOME": "/srv"})
     assert r.returncode == 1 and "tidak valid" in r.stderr
-    (tmp / "nested").mkdir()
-    r = migrate("prepare", "--dry-run", env={**env, "BMTM_HOME": str(Path(env["BMTM_OLD_HOME"]) / "bmtm")})
+    r = migrate("prepare", "--dry-run", env={**env, "BMTM_HOME": str(Path(env["BMTM_OLD_HOME"]) / U)})
     assert r.returncode == 1 and "tidak boleh di dalam" in r.stderr
     assert not calls.exists()
 
