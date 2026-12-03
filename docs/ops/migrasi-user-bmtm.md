@@ -50,13 +50,23 @@ didefinisikan di `ecosystem.config.js` (gabungan `ecosystem.api/lab/web.config.j
    SQLite backup API, dan `.env` ikut tersalin tanpa dicetak. Sesudah itu prepare membuat venv baru,
    memasang pm2 untuk bmtm di `~/.local`, membuat unit `pm2-bmtm` dan pm2-logrotate (retain 30),
    lalu memasang alat ops ke `~/bin`. Key tim bertanda `bmtm-team:<nama>` ikut disalin.
-5. Uji: login `ssh bmtm@<server>` dengan key sendiri, lalu `pm2 ls` (baru ada pm2-logrotate).
+5. File `.env` (backend, frontend, `fe-build`) dan `/etc/default/bmtm-backup` tidak ikut rsync.
+   Masing-masing disalin sendiri (600, milik bmtm). Sesudah itu, di **salinannya saja**, nilai yang
+   menunjuk ke `/root/...` diganti menjadi `/srv/bmtm/...`, misalnya `LAB_ENGINE_PATH` dan
+   `LAB_ENGINE_PYTHON` (tanda kutip tetap dipertahankan, begitu juga daftar yang dipisah koma).
+   File asli di `/root` tidak pernah ditulis. Yang dicetak hanya nama key-nya, nilainya tidak.
+   Penggantian ini perlu karena tanpa itu nilai lama menang atas `BMTM_HOME`, padahal user bmtm
+   tidak bisa membaca `/root`. Kalau sesudah penggantian masih ada nilai berisi `/root`, prepare
+   **gagal** dan mencetak nama key-nya; ubah nilai itu di salinan di `/srv/bmtm`, lalu ulangi.
+   Ubah `.env` di `/root` saja sampai cutover selesai, karena cutover menyalin ulang dari sana.
+6. Uji: login `ssh bmtm@<server>` dengan key sendiri, lalu `pm2 ls` (baru ada pm2-logrotate).
    Kalau repo GitHub privat, siapkan akses baca untuk user bmtm (prepare memberi peringatan).
 
 ## 3. Hari H: cutover
 
 Syarat: menit :15–:44 UTC, jauh dari close candle 4H (00/04/08/12/16/20 UTC); tidak ada job Lab
-yang sedang jalan; API lama sehat; tidak ada deploy lain.
+yang sedang jalan; API lama sehat; tidak ada deploy lain; salinan `.env` bersih dari `/root`
+(dicek lagi di awal cutover).
 
 ```
 bash ops/migrate-to-user.sh cutover --dry-run
@@ -65,9 +75,10 @@ bash ops/migrate-to-user.sh cutover        # ketik CUTOVER untuk lanjut
 
 Urutannya:
 
-1. Cron root (`/etc/cron.d/bmtm-backup`, `bmtm-watchdog`) dipindah, supaya watchdog lama tidak
+1. Sinkron awal selagi app root masih jalan. `.env` disalin ulang dari `/root`, ditulis ulang,
+   lalu dicek. Kalau masih ada `/root`, cutover berhenti di sini, sebelum ada yang dimatikan.
+2. Cron root (`/etc/cron.d/bmtm-backup`, `bmtm-watchdog`) dipindah, supaya watchdog lama tidak
    mengirim alarm palsu.
-2. Sinkron awal selagi app root masih jalan.
 3. App root dihentikan dengan urutan worker, web, lalu API. **Downtime mulai di sini.** Sesudah itu
    `pm2 save` root, supaya reboot tidak menyalakan app lama.
 4. Sinkron akhir: folder backend, `lab.db` dan `bmtm_trading.db` (salinan konsisten),
@@ -77,8 +88,8 @@ Urutannya:
 6. Crontab bmtm dipasang. `/usr/local/bin/bmtm-deploy` milik root diganti penunjuk ke user bmtm.
 7. Cek akhir.
 
-Kalau ada error sesudah API lama berhenti, skrip langsung menyalakan lagi app root. Kalau API baru
-sudah sempat jalan, skrip menjalankan rollback penuh.
+Kalau ada error sesudah cron root dipindah, skrip langsung mengembalikan cron itu dan menyalakan
+lagi app root. Kalau API baru sudah sempat jalan, skrip menjalankan rollback penuh.
 
 **Perkiraan downtime.** Webhook dan API mati sejak `pm2 stop bmtm-api` sampai API baru menjawab:
 

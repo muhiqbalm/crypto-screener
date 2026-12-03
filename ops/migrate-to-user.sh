@@ -22,6 +22,8 @@ BMTM_HOME=${BMTM_HOME:-/srv/bmtm}; BMTM_HOME=${BMTM_HOME%/}
 OLD=${BMTM_OLD_HOME:-/root}; OLD=${OLD%/}          # lokasi lama (sumber migrasi)
 OLD_PM2=$OLD/.pm2
 SRC=$(cd "$(dirname "$0")/.." && pwd)              # checkout repo ini: ecosystem, ops/, crontab
+PY=${PY:-/usr/bin/python3}
+ENVTOOL=$SRC/ops/migrate_env_paths.py              # /root -> BMTM_HOME di salinan .env (nama key saja yang dicetak)
 LOG=/var/log/bmtm-migrate.log
 STASH=/var/backups/bmtm-migrate                    # milik root: cron root lama, salinan DB saat rollback, arsip
 STATE_FILE=$STASH/state
@@ -109,7 +111,8 @@ guard() {
 }
 on_err() { log "BERHENTI: perintah gagal (exit $1) di baris $2; langkah berikutnya tidak dijalankan" >&2; emergency; exit "$1"; }
 # Error di tengah cutover tidak boleh meninggalkan webhook mati.
-#   CRIT=1: app root sudah stop, API bmtm belum start -> data di $OLD belum berubah: nyalakan app root lagi.
+#   CRIT=1: cron root sudah dipindah / app root (mungkin) stop, API bmtm belum start -> data di $OLD
+#           belum berubah: cron + app root dinyalakan lagi.
 #   CRIT=2: API bmtm sudah start (mungkin sudah menerima webhook) -> rollback penuh (DB disalin balik).
 CRIT=0
 emergency() {
@@ -155,7 +158,7 @@ sync_back() {
 # sqlite_copy SRC DST: salinan konsisten (online-backup API) + quick_check, ganti atomik,
 # -wal/-shm lama di tujuan dibuang.
 sqlite_copy() {
-  run /usr/bin/python3 - "$1" "$2" <<'PY'
+  run "$PY" - "$1" "$2" <<'PY'
 import os, sqlite3, sys
 src, dst = sys.argv[1:3]
 tmp = dst + ".migrate-tmp"
@@ -188,13 +191,14 @@ copy_dbs_in() {
 }
 # Backend: kode, .env, data/, output/, TRADING_HALT; DB tidak (lewat sqlite_copy).
 sync_backend() {
-  sync_in "$OLD/crypto-screener" "$BMTM_HOME/crypto-screener" --delete --exclude=.venv --exclude=__pycache__ "${DB_EXCL[@]}"
+  sync_in "$OLD/crypto-screener" "$BMTM_HOME/crypto-screener" --delete --exclude=.venv --exclude=__pycache__ \
+    --exclude='.env*' "${DB_EXCL[@]}"
 }
 sync_pm2_logs() { sync_in "$OLD_PM2/logs" "$BMTM_HOME/.pm2/logs" --include='bmtm-*' --exclude='*'; }
 # Semua kode + data tanpa DB. Kedua kalinya (cutover) hanya mengirim yang berubah.
 sync_code_and_data() {
   sync_backend
-  sync_in "$OLD/crypto-screener-fe" "$BMTM_HOME/crypto-screener-fe" --delete --exclude=.next/cache
+  sync_in "$OLD/crypto-screener-fe" "$BMTM_HOME/crypto-screener-fe" --delete --exclude=.next/cache --exclude='.env*'
   sync_in "$OLD/bmtm-lab-engine" "$BMTM_HOME/bmtm-lab-engine" --delete
   sync_in "$OLD/bmtm-v2" "$BMTM_HOME/bmtm-v2" --delete --exclude=venv --exclude=__pycache__
   sync_in "$OLD/research" "$BMTM_HOME/research"
@@ -202,12 +206,49 @@ sync_code_and_data() {
   sync_in "$OLD/backups/weekly" "$BMTM_HOME/backups/weekly"
   sync_in "$OLD/deploy/state" "$BMTM_HOME/deploy/state"
   sync_in "$OLD/deploy/repos" "$BMTM_HOME/deploy/repos"
-  sync_in "$OLD/fe-build" "$BMTM_HOME/fe-build" --include='.env*' --exclude='*'
   local f
   for f in "$OLD"/bmtm_webhook_evidence*.log; do
     if [ -f "$f" ]; then run install -m 600 -o "$BMTM_USER" -g "$BMTM_USER" "$f" "$BMTM_HOME/${f##*/}"; fi
   done
 }
+# .env* dan config backup: disalin tanpa rsync, lalu path lama ($OLD/...) di NILAI-nya diganti ke
+# BMTM_HOME, hanya di salinan (file asli di $OLD tidak pernah ditulis). Tanpa ini, misalnya
+# LAB_ENGINE_PATH=$OLD/bmtm-lab-engine menang atas BMTM_HOME, padahal bmtm tidak bisa membaca $OLD.
+env_copy() {  # env_copy SRC DST
+  local s=$1 d=$2
+  in_home "$d"
+  run install -m 600 -o "$BMTM_USER" -g "$BMTM_USER" "$s" "$d"
+  if [ $DRY = 1 ] && [ -r "$s" ]; then "$PY" "$ENVTOOL" plan --old "$OLD" --new "$BMTM_HOME" "$s"; fi
+  run "$PY" "$ENVTOOL" rewrite --old "$OLD" --new "$BMTM_HOME" "$d"
+}
+env_files_new() {  # salinan yang sekarang ada di BMTM_HOME
+  local d f
+  for d in crypto-screener crypto-screener-fe fe-build; do
+    for f in "$BMTM_HOME/$d"/.env*; do if [ -f "$f" ]; then echo "$f"; fi; done
+  done
+  if [ -f "$BMTM_HOME/etc/bmtm-backup.conf" ]; then echo "$BMTM_HOME/etc/bmtm-backup.conf"; fi
+}
+copy_env_files() {
+  local d f
+  for d in crypto-screener crypto-screener-fe fe-build; do
+    for f in "$OLD/$d"/.env*; do
+      [ -f "$f" ] || continue
+      [ -d "$BMTM_HOME/$d" ] || run install -d -m 700 -o "$BMTM_USER" -g "$BMTM_USER" "$BMTM_HOME/$d"
+      env_copy "$f" "$BMTM_HOME/$d/${f##*/}"
+    done
+  done
+  if [ -f /etc/default/bmtm-backup ]; then env_copy /etc/default/bmtm-backup "$BMTM_HOME/etc/bmtm-backup.conf"; fi
+}
+env_check() {  # tidak boleh ada nilai yang masih menunjuk ke $OLD (hanya nama key yang dicetak)
+  local files
+  files=$(env_files_new)
+  if [ -z "$files" ]; then log "  (belum ada salinan .env untuk dicek)"; return 0; fi
+  # shellcheck disable=SC2086
+  "$PY" "$ENVTOOL" check --old "$OLD" --new "$BMTM_HOME" $files \
+    || fail "salinan .env masih berisi $OLD (nama key di atas): ubah nilainya di $BMTM_HOME, lalu ulangi"
+  log "  salinan .env bersih dari $OLD"
+}
+
 # Ecosystem PM2 + alat ops dari checkout ini (sync --delete di atas bisa menimpanya).
 install_ops_files() {
   local f
@@ -290,7 +331,7 @@ setup_pm2() {
     local k v
     while IFS=$'\t' read -r k v; do
       [ -n "$k" ] && [ "$k" != retain ] && as_bmtm pm2 set "pm2-logrotate:$k" "$v"
-    done < <(/usr/bin/python3 -c 'import json,sys
+    done < <("$PY" -c 'import json,sys
 for k, v in (json.load(open(sys.argv[1])).get("pm2-logrotate") or {}).items():
     if isinstance(v, bool):
         v = str(v).lower()
@@ -304,7 +345,7 @@ for k, v in (json.load(open(sys.argv[1])).get("pm2-logrotate") or {}).items():
 compare_pm2() {
   can_probe || { log "  (perbandingan PM2 root dilewati: butuh root)"; return 0; }
   log "Definisi PM2 root sekarang (bandingkan dengan ecosystem baru di bawahnya):"
-  PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+  PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
 for p in json.load(sys.stdin):
     if not str(p.get("name","")).startswith("bmtm-"): continue
     e = p.get("pm2_env") or {}
@@ -318,11 +359,12 @@ for p in json.load(sys.stdin):
 do_prepare() {
   guard
   case $(state) in none|prepared|rolledback) ;; *) die "status migrasi '$(state)': prepare hanya sebelum cutover (atau sesudah rollback)" ;; esac
-  for f in ecosystem.config.js ecosystem.api.config.js ecosystem.web.config.js ops/cron/bmtm.crontab ops/systemd/pm2-bmtm.service; do
+  for f in ecosystem.config.js ecosystem.api.config.js ecosystem.web.config.js ops/cron/bmtm.crontab ops/systemd/pm2-bmtm.service \
+           ops/migrate_env_paths.py; do
     [ -f "$SRC/$f" ] || die "checkout $SRC tidak berisi $f (pakai checkout yang memuat perubahan ini)"
   done
   for t in rsync runuser curl node; do command -v "$t" >/dev/null || fail "perintah $t tidak ada"; done
-  [ -x /usr/bin/python3 ] || fail "/usr/bin/python3 tidak ada"
+  [ -x "$PY" ] || fail "$PY tidak ada"
   if [ -f /etc/cron.allow ] && ! grep -qx "$BMTM_USER" /etc/cron.allow; then fail "root: tambahkan $BMTM_USER ke /etc/cron.allow"; fi
   if can_probe; then  # ruang disk: semua yang disalin + 10%
     local need=0 d free
@@ -349,15 +391,9 @@ do_prepare() {
   log "2. [ROOT] salin kode + data (DB lewat SQLite backup API), .env ikut tanpa dicetak"
   sync_code_and_data
   copy_dbs_in
-  local d
-  for d in crypto-screener crypto-screener-fe fe-build; do
-    if [ -d "$BMTM_HOME/$d" ] || [ $DRY = 1 ]; then
-      run find "$BMTM_HOME/$d" -maxdepth 1 -name '.env*' -type f -exec chmod 600 {} +
-    fi
-  done
-  if [ -f /etc/default/bmtm-backup ]; then
-    run install -m 600 -o "$BMTM_USER" -g "$BMTM_USER" /etc/default/bmtm-backup "$BMTM_HOME/etc/bmtm-backup.conf"
-  fi
+  log "   .env*: salin (600, milik $BMTM_USER), lalu $OLD/... di nilainya -> $BMTM_HOME/... (salinan saja)"
+  copy_env_files
+  env_check
   if [ -f "$OLD/.config/rclone/rclone.conf" ]; then
     run install -d -m 700 -o "$BMTM_USER" -g "$BMTM_USER" "$BMTM_HOME/.config" "$BMTM_HOME/.config/rclone"
     run install -m 600 -o "$BMTM_USER" -g "$BMTM_USER" "$OLD/.config/rclone/rclone.conf" "$BMTM_HOME/.config/rclone/rclone.conf"
@@ -431,13 +467,14 @@ preflight_cutover() {
            "/etc/systemd/system/pm2-$BMTM_USER.service"; do
     [ -e "$p" ] || fail "belum ada: $p (jalankan prepare dulu)"
   done
+  env_check
   can_probe || return 0
   id -nG "$BMTM_USER" | tr ' ' '\n' | grep -qx adm || fail "$BMTM_USER belum di grup adm"
   venv_same "$OLD/crypto-screener/.venv" "$BMTM_HOME/crypto-screener/.venv"
   venv_same "$OLD/bmtm-v2/venv" "$BMTM_HOME/bmtm-v2/venv"
   [ "$(code_of "$API/api/v1/health")" = 200 ] || fail "API root sekarang tidak sehat; jangan migrasi sistem yang sedang rusak"
   local lab=$OLD/crypto-screener/data/lab/lab.db n=0
-  [ -f "$lab" ] && n=$(/usr/bin/python3 -c 'import sqlite3,sys
+  [ -f "$lab" ] && n=$("$PY" -c 'import sqlite3,sys
 c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
 print(c.execute("select count(*) from lab_jobs where status = ?", ("running",)).fetchone()[0])' "$lab")
   if [ "$n" -gt 0 ] && [ $ALLOW_JOBS = 0 ]; then
@@ -472,7 +509,7 @@ final_sync() {  # app root sudah berhenti: hanya yang ditulis app (folder lain s
   fi
   install_ops_files
 }
-pm2_user_names() { can_probe || return 0; q_bmtm pm2 jlist 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+pm2_user_names() { can_probe || return 0; q_bmtm pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
 print(" ".join(p["name"] for p in json.load(sys.stdin) if p["name"].startswith("bmtm-")))' 2>/dev/null || true; }
 start_user_app() { as_bmtm pm2 start "$BMTM_HOME/crypto-screener/ecosystem.config.js" --only "$1"; }
 
@@ -481,20 +518,22 @@ do_cutover() {
   case $(state) in prepared|rolledback) ;; *) fail "status migrasi '$(state)': cutover butuh prepare dulu" ;; esac
   window
   preflight_cutover
-  log "Rencana cutover: cron root dipindah -> sinkron awal (online) -> stop app root -> sinkron akhir"
+  log "Rencana cutover: sinkron awal (online) + cek .env -> cron root dipindah -> stop app root -> sinkron akhir"
   log "-> start app bmtm (API dulu) -> cek -> crontab bmtm. Webhook mati dari stop bmtm-api sampai API baru sehat."
   confirm CUTOVER
   local t0 t1 tw0 tw1 old
-  log "1. [ROOT] cron root dipindah ke $STASH/cron.d (dipulihkan saat rollback)"
-  stash_root_cron
-  log "2. sinkron awal (app root masih jalan)"
+  log "1. sinkron awal (app root masih jalan); .env disalin ulang dari $OLD lalu ditulis ulang + dicek"
   sync_code_and_data
   sync_pm2_logs
+  copy_env_files
+  env_check
+  log "2. [ROOT] cron root dipindah ke $STASH/cron.d (supaya watchdog lama tidak alarm palsu)"
+  stash_root_cron
+  CRIT=1   # dari sini, error apa pun -> cron + app root dipulihkan otomatis
   log "3. [ROOT] stop app root: worker, web, lalu API (DOWNTIME mulai); pm2 save root supaya reboot tidak menyalakannya"
   pm2_root stop bmtm-lab-worker
   tw0=$(date +%s); pm2_root stop bmtm-web
   t0=$(date +%s); pm2_root stop bmtm-api
-  CRIT=1
   pm2_root save
   log "4. sinkron akhir: DB (SQLite backup API), data/, output/, TRADING_HALT, log"
   final_sync
@@ -536,7 +575,7 @@ check_user_instance() {
   c=$(webhook_code); log "  webhook passphrase salah: $c (harus 401)"; [ "$c" = 401 ] || bad=1
   c=$(code_of "$WEB/login"); log "  web /login: $c"; [ "$c" = 200 ] || bad=1
   sleep 15   # app yang crash-loop terlihat dari jumlah restart
-  q_bmtm pm2 jlist | /usr/bin/python3 -c 'import json,sys
+  q_bmtm pm2 jlist | "$PY" -c 'import json,sys
 bad = 0
 for p in json.load(sys.stdin):
     if not p["name"].startswith("bmtm-"): continue
@@ -544,8 +583,8 @@ for p in json.load(sys.stdin):
     print("  pm2 %s: %s, restart %s" % (p["name"], e["status"], e.get("restart_time", 0)))
     bad |= e["status"] != "online"
 sys.exit(1 if bad else 0)' || bad=1
-  q_bmtm /usr/bin/python3 "$BMTM_HOME/bin/bmtm-watchdog.py" --status | sed 's/^/  watchdog /'
-  q_bmtm /usr/bin/python3 "$BMTM_HOME/bin/bmtm-watchdog.py" --status | grep -q MASALAH && bad=1
+  q_bmtm "$PY" "$BMTM_HOME/bin/bmtm-watchdog.py" --status | sed 's/^/  watchdog /'
+  q_bmtm "$PY" "$BMTM_HOME/bin/bmtm-watchdog.py" --status | grep -q MASALAH && bad=1
   [ $bad = 0 ] || die "ada cek yang gagal (lihat di atas); API/webhook diputuskan operator: perbaiki, atau rollback"
   log "  semua cek OK"
 }
@@ -606,7 +645,7 @@ do_finalize() {
   [ "$(state)" = cutover ] || fail "status migrasi '$(state)': finalize hanya beberapa hari setelah cutover"
   if [ $DRY = 0 ]; then
     [ "$(code_of "$API/api/v1/health")" = 200 ] && [ "$(webhook_code)" = 401 ] || die "instance bmtm tidak sehat; jangan finalize"
-    [ -z "$(PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+    [ -z "$(PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
 print(" ".join(p["name"] for p in json.load(sys.stdin) if p["name"].startswith("bmtm-") and p["pm2_env"]["status"] == "online"))')" ] \
       || die "masih ada app bmtm online di PM2 root"
   fi
@@ -650,9 +689,9 @@ do_status() {
   echo "health         : API $(code_of "$API/api/v1/health"), web $(code_of "$WEB/login"), webhook salah $(webhook_code)"
   if [ $IS_ROOT = 1 ]; then
     echo "crontab $BMTM_USER  : $(crontab -u "$BMTM_USER" -l 2>/dev/null | grep -c bmtm || true) baris bmtm"
-    echo "PM2 root       : $(PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+    echo "PM2 root       : $(PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
 print(" ".join(p["name"]+"="+p["pm2_env"]["status"] for p in json.load(sys.stdin) if p["name"].startswith("bmtm-")))' 2>/dev/null || echo '?')"
-    echo "PM2 $BMTM_USER      : $(q_bmtm pm2 jlist 2>/dev/null | /usr/bin/python3 -c 'import json,sys
+    echo "PM2 $BMTM_USER      : $(q_bmtm pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
 print(" ".join(p["name"]+"="+p["pm2_env"]["status"] for p in json.load(sys.stdin) if p["name"].startswith("bmtm-")))' 2>/dev/null || echo '?')"
   fi
 }

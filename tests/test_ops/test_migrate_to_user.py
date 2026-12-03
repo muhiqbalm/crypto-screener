@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,7 @@ def sandbox(tmp_path):
     (app / ".venv/pyvenv.cfg").write_text("home = /usr/bin\nversion = 3.12.3\n")
     (app / ".venv/bin/python").write_text("#!/bin/sh\nexit 0\n")
     (app / ".venv/bin/python").chmod(0o755)
-    (app / ".env").write_text("SECRET_VALUE_MUST_NOT_PRINT=1\n")
+    (app / ".env").write_text(f"TRADING_JWT_SECRET=value-must-not-print\nLAB_ENGINE_PATH={old}/engine-dir-x\n")
     sqlite3.connect(app / "data/lab/lab.db").close()
     sqlite3.connect(app / "bmtm_trading.db").close()
     for d in ("crypto-screener-fe/.next", "bmtm-lab-engine", "bmtm-v2/venv/bin", "deploy/state"):
@@ -44,7 +45,8 @@ def sandbox(tmp_path):
         f.write_text(f'#!/bin/bash\necho "{name} $*" >> "{calls}"\nexit 0\n')
         f.chmod(0o755)
     env = {"PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(tmp_path), "LC_ALL": "C",
-           "BMTM_USER": U, "BMTM_HOME": str(tmp_path / "srv" / U), "BMTM_OLD_HOME": str(old)}
+           "BMTM_USER": U, "BMTM_HOME": str(tmp_path / "srv" / U), "BMTM_OLD_HOME": str(old),
+           "PY": sys.executable}
     return tmp_path, env, calls
 
 
@@ -56,9 +58,11 @@ def migrate(*args, env):
 @pytest.mark.parametrize("cmd, expect", [
     ("prepare", ["useradd --create-home --home-dir", f"usermod -aG adm {U}", f"rsync -a --chown={U}:{U}",
                  "-m venv", "pip install", "npm install -g", f"systemctl enable pm2-{U}",
-                 "pm2 install pm2-logrotate", "pm2 set pm2-logrotate:retain 30", "bin/bmtm-deploy"]),
+                 "pm2 install pm2-logrotate", "pm2 set pm2-logrotate:retain 30", "bin/bmtm-deploy",
+                 "migrate_env_paths.py rewrite", "akan diganti", "LAB_ENGINE_PATH"]),
     ("cutover", ["/etc/cron.d/bmtm-backup", "pm2 stop bmtm-lab-worker", "pm2 stop bmtm-api", "pm2 save",
-                 "lab.db", "bmtm_trading.db", "pm2 start", "--only bmtm-api", f"crontab -u {U}"]),
+                 "lab.db", "bmtm_trading.db", "pm2 start", "--only bmtm-api", f"crontab -u {U}",
+                 "migrate_env_paths.py rewrite", "LAB_ENGINE_PATH"]),
     ("rollback", [f"crontab -u {U}", "pm2 stop bmtm-lab-worker bmtm-web bmtm-api", "pm2 start bmtm-api",
                   "rsync -rlpt"]),
     ("finalize", ["pm2 delete bmtm-api bmtm-lab-worker bmtm-web", "tar -C", "rm -rf", "BMTM-SUDAH-PINDAH"]),
@@ -72,7 +76,7 @@ def test_dry_run_prints_the_plan_and_changes_nothing(sandbox, cmd, expect):
         assert e in out, (e, out)
     assert not calls.exists(), calls.read_text()                   # no mutating command ran
     assert not (tmp / "srv").exists()                                # nothing created
-    assert "SECRET_VALUE_MUST_NOT_PRINT" not in out                  # .env never printed
+    assert "value-must-not-print" not in out and "engine-dir-x" not in out   # .env values never printed
 
 
 def test_real_run_needs_root_and_bmtm_home_must_be_bmtms(sandbox):

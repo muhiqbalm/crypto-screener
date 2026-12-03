@@ -15,6 +15,7 @@ ALLOWED = {
     "ops/lab_baskets_seed.json": "historical provenance text inside seeded data (engine_commit)",
     "tests/test_ops/test_repo_hygiene.py": "this test",
     "tests/test_ops/test_run_as_bmtm.py": "asserts that /root is absent from the PM2 config",
+    "tests/test_ops/test_migrate_env_paths.py": "fixture .env holding pre-migration /root values",
 }
 SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "__pycache__", "data", "output", ".pytest_cache"}
 
