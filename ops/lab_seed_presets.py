@@ -16,10 +16,10 @@ Paper only: no exchange keys, no orders, nothing under src/trading. Lab watches 
 send Telegram; this script also forces LAB_TELEGRAM_ENABLED=0 for its own process and
 never edits .env.
 
-Dry-run by default; pass --apply to write.
+Dry-run by default; pass --apply to write. Run as user bmtm (~ = BMTM_HOME, default /srv/bmtm):
 
-    /root/crypto-screener/.venv/bin/python ops/lab_seed_presets.py --repo /root/crypto-screener          # plan
-    /root/crypto-screener/.venv/bin/python ops/lab_seed_presets.py --repo /root/crypto-screener --apply  # write
+    ~/crypto-screener/.venv/bin/python ops/lab_seed_presets.py --repo ~/crypto-screener          # plan
+    ~/crypto-screener/.venv/bin/python ops/lab_seed_presets.py --repo ~/crypto-screener --apply  # write
 """
 from __future__ import annotations
 

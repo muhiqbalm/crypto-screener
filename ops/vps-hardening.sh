@@ -3,7 +3,7 @@
 #
 # Usage (on the VPS, from a checkout of this branch):
 #   sudo ops/vps-hardening.sh                     # dry run: show what would change, all safe steps
-#   sudo ops/vps-hardening.sh --apply perms needrestart fail2ban backup nginx
+#   sudo ops/vps-hardening.sh --apply perms needrestart fail2ban nginx
 #   sudo ops/vps-hardening.sh --apply ssh --i-have-tested-key-login
 #   sudo ops/vps-hardening.sh --apply docker-off
 #
@@ -11,20 +11,22 @@
 #   perms        LOW  / none                      / none   chmod 600 secrets+DBs, 700 dirs
 #   needrestart  LOW  / none                      / protects it (no auto-restart of pm2-root)
 #   fail2ban     LOW  / fail2ban reload           / none   (TradingView IPs in ignoreip)
-#   backup       LOW  / none                      / none   new backup script + restore drill cron
+#   backup       -    (moved) backups run as user bmtm from its crontab, see ops/cron/bmtm.crontab
 #   nginx        MED  / nginx reload (graceful)   / webhook block unchanged; nginx -t gated,
 #                                                            auto-rollback if the post-check fails
 #   ssh          HIGH / ssh reload (sessions kept)/ none   key-only login; needs --i-have-tested-key-login
 #   docker-off   LOW  / stops dockerd             / none   (no containers exist)
 #
-# Every replaced file is copied to /root/backups/hardening-<UTC stamp>/ first.
-# Nothing here touches /root/crypto-screener code, .env values, PM2 or bmtm-api.
+# Every replaced system file is copied to /var/backups/bmtm-hardening-<UTC stamp>/ first.
+# BMTM runs as user bmtm under BMTM_HOME (default /srv/bmtm); nothing here touches its
+# code, .env values, PM2 or bmtm-api (perms only chmods, ownership stays bmtm).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-APP=/root/crypto-screener
+BMTM_HOME=${BMTM_HOME:-/srv/bmtm}; BMTM_HOME=${BMTM_HOME%/}
+APP=$BMTM_HOME/crypto-screener
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-SAVE=/root/backups/hardening-$STAMP
+SAVE=/var/backups/bmtm-hardening-$STAMP
 APPLY=0; KEY_OK=0; STEPS=()
 for a in "$@"; do
   case "$a" in
@@ -34,7 +36,7 @@ for a in "$@"; do
     *) STEPS+=("$a") ;;
   esac
 done
-[ ${#STEPS[@]} -gt 0 ] || STEPS=(perms needrestart fail2ban backup nginx)
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(perms needrestart fail2ban nginx)
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 
 say()  { printf '\033[1m[%s]\033[0m %s\n' "$1" "$2"; }
@@ -53,24 +55,25 @@ install_file() {
 step_perms() {
   say perms "secrets and databases readable by root only"
   local f
-  for f in "$APP/.env" /root/crypto-screener-fe/.env /root/crypto-screener-fe/.env.local \
-           /root/fe-build/.env /root/fe-build/.env.local \
+  for f in "$APP/.env" "$BMTM_HOME/crypto-screener-fe/.env" "$BMTM_HOME/crypto-screener-fe/.env.local" \
+           "$BMTM_HOME/fe-build/.env" "$BMTM_HOME/fe-build/.env.local" "$BMTM_HOME/etc/bmtm-backup.conf" \
            "$APP"/bmtm_trading.db* "$APP"/data/lab/lab.db*; do
     [ -e "$f" ] || continue
     [ "$(stat -c %a "$f")" = 600 ] && continue
     echo "    $f $(stat -c %a "$f") -> 600"; run chmod 600 "$f"
   done
-  for d in /root/backups "$APP/data" "$APP/data/lab" "$APP/output/logs" /root/.pm2/logs; do
+  for d in "$BMTM_HOME" "$BMTM_HOME/backups" "$APP/data" "$APP/data/lab" "$APP/output/logs" "$BMTM_HOME/.pm2/logs"; do
     [ -d "$d" ] || continue
     [ "$(stat -c %a "$d")" = 700 ] && continue
     echo "    dir $d $(stat -c %a "$d") -> 700"; run chmod 700 "$d"
   done
   # backup snapshots taken by hand (pre-*/validation-*) may contain .env and DB copies
   local n
-  n=$(find /root/backups -type f -perm /077 | wc -l)
-  if [ "$n" -gt 0 ]; then echo "    $n backup files group/other-readable -> 600"; run find /root/backups -type f -perm /077 -exec chmod 600 {} +; fi
-  n=$(find /root/backups -mindepth 1 -type d -perm /077 | wc -l)
-  if [ "$n" -gt 0 ]; then echo "    $n backup dirs -> 700"; run find /root/backups -mindepth 1 -type d -perm /077 -exec chmod 700 {} +; fi
+  [ -d "$BMTM_HOME/backups" ] || return 0
+  n=$(find "$BMTM_HOME/backups" -type f -perm /077 | wc -l)
+  if [ "$n" -gt 0 ]; then echo "    $n backup files group/other-readable -> 600"; run find "$BMTM_HOME/backups" -type f -perm /077 -exec chmod 600 {} +; fi
+  n=$(find "$BMTM_HOME/backups" -mindepth 1 -type d -perm /077 | wc -l)
+  if [ "$n" -gt 0 ]; then echo "    $n backup dirs -> 700"; run find "$BMTM_HOME/backups" -mindepth 1 -type d -perm /077 -exec chmod 700 {} +; fi
 }
 
 step_needrestart() {
@@ -97,27 +100,10 @@ step_fail2ban() {
 }
 
 step_backup() {
-  say backup "full daily backup (both DBs + configs, integrity-checked) + weekly restore drill"
-  install_file "$HERE/backup/bmtm-backup.sh" /usr/local/bin/bmtm-backup.sh 700 || true
-  install_file "$HERE/backup/bmtm-restore-test.sh" /usr/local/bin/bmtm-restore-test.sh 700 || true
-  local cron; cron=$(mktemp)
-  cat > "$cron" <<'CRON'
-30 2 * * * root /usr/local/bin/bmtm-backup.sh >/dev/null 2>&1
-15 3 * * 1 root /usr/local/bin/bmtm-restore-test.sh >> /var/log/bmtm-backup.log 2>&1
-CRON
-  install_file "$cron" /etc/cron.d/bmtm-backup 644 || true
-  rm -f "$cron"
-  if [ ! -f /etc/default/bmtm-backup ]; then
-    echo "    new file: /etc/default/bmtm-backup (off-site disabled until AGE_RECIPIENT + RCLONE_REMOTE are set)"
-    if [ $APPLY = 1 ]; then
-      install -m 600 /dev/null /etc/default/bmtm-backup
-      printf '%s\n' '# AGE_RECIPIENT=age1...        # public key; keep the private key OFF this server' \
-                    '# RCLONE_REMOTE=remote:bucket   # configure with: rclone config' \
-                    'ALERT_TELEGRAM=1' > /etc/default/bmtm-backup
-    fi
-  fi
-  if [ $APPLY = 1 ]; then
-    /usr/local/bin/bmtm-backup.sh && /usr/local/bin/bmtm-restore-test.sh | sed 's/^/    /'
+  say backup "moved: backup + restore drill run as user bmtm (crontab bmtm, ops/cron/bmtm.crontab)"
+  echo "    nothing to do as root; see docs/ops/migrasi-user-bmtm.md"
+  if [ -e /etc/cron.d/bmtm-backup ]; then
+    echo "    NOTE: /etc/cron.d/bmtm-backup still exists (root cron); ops/migrate-to-user.sh cutover removes it"
   fi
 }
 
@@ -160,10 +146,13 @@ step_nginx() {
 
 step_ssh() {
   say ssh "key-only login, no X11, fewer auth tries"
-  local keys
-  keys=$(grep -cE '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys 2>/dev/null || echo 0)
-  echo "    root authorized_keys entries: $keys"
+  local keys bkeys
+  # root's own keys (Andra) and the team's keys for user bmtm
+  keys=$(grep -cE '^(ssh-|ecdsa-|sk-)' ~root/.ssh/authorized_keys 2>/dev/null || echo 0)
+  bkeys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$BMTM_HOME/.ssh/authorized_keys" 2>/dev/null || echo 0)
+  echo "    root authorized_keys entries: $keys; bmtm authorized_keys entries: $bkeys"
   if [ "$keys" = 0 ]; then echo "    ABORT: no authorized key - you would be locked out" >&2; return 1; fi
+  if [ "$bkeys" = 0 ]; then echo "    WARNING: user bmtm has no key yet - the team cannot log in (ops/add_team_ssh_key.sh)" >&2; fi
   if [ $APPLY = 1 ] && [ $KEY_OK = 0 ]; then
     echo "    ABORT: first log in with your key in a NEW terminal (ssh -o PasswordAuthentication=no root@host)," >&2
     echo "           then re-run with --i-have-tested-key-login. Keep the current session open." >&2
@@ -190,6 +179,6 @@ for s in "${STEPS[@]}"; do
     *) echo "unknown step: $s" >&2; exit 2 ;;
   esac
 done
-[ $APPLY = 1 ] && [ -d "$SAVE" ] && say done "previous files saved under $SAVE"
+[ $APPLY = 1 ] && [ -d "$SAVE" ] && say "done" "previous files saved under $SAVE"
 [ $APPLY = 0 ] && say dry-run "nothing changed; re-run with --apply <steps>"
 exit 0

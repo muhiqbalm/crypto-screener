@@ -7,14 +7,15 @@ backup snapshots. This re-wraps every ``*_encrypted`` column of
 ciphertext is decrypted and re-encrypted in memory, plaintext is never written
 or printed.
 
-Run in a maintenance window (it is part of the live-trading setup):
+Run as user bmtm (~ = BMTM_HOME, default /srv/bmtm) in a maintenance window
+(it is part of the live-trading setup):
 
     pm2 stop bmtm-api                       # no webhook may read creds mid-rotation
-    NEW_KEY=$(/root/crypto-screener/.venv/bin/python -c \
+    NEW_KEY=$(~/crypto-screener/.venv/bin/python -c \
         "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-    OLD_KEY=$(grep ^TRADING_ENCRYPTION_KEY= /root/crypto-screener/.env | cut -d= -f2-)
-    OLD_KEY=$OLD_KEY NEW_KEY=$NEW_KEY /root/crypto-screener/.venv/bin/python \
-        ops/rotate_encryption_key.py /root/crypto-screener/bmtm_trading.db          # dry run
+    OLD_KEY=$(grep ^TRADING_ENCRYPTION_KEY= ~/crypto-screener/.env | cut -d= -f2-)
+    OLD_KEY=$OLD_KEY NEW_KEY=$NEW_KEY ~/crypto-screener/.venv/bin/python \
+        ops/rotate_encryption_key.py ~/crypto-screener/bmtm_trading.db          # dry run
     ... same command with --apply
     # then set TRADING_ENCRYPTION_KEY=$NEW_KEY in .env (chmod 600) and:
     pm2 start bmtm-api   # verify GET /trading/users/me/credentials and balance work
