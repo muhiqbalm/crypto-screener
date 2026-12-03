@@ -654,7 +654,8 @@ print(" ".join(p["name"] for p in json.load(sys.stdin) if p["name"].startswith("
   for d in "$OLD"/bmtm_webhook_evidence*.log; do if [ -f "$d" ]; then items="$items ${d##*/}"; fi; done
   archive=$STASH/root-bmtm-$(date -u +%Y%m%d).tar.gz
   log "Rencana finalize: app bmtm dihapus dari PM2 root; arsip$items -> $archive (tanpa venv/node_modules/.next);"
-  log "folder lama dihapus setelah arsip lolos cek; penunjuk di $OLD/BMTM-SUDAH-PINDAH.txt"
+  log "folder lama dihapus setelah arsip lolos cek; penunjuk di $OLD/BMTM-SUDAH-PINDAH.txt;"
+  log "PM2 root (pm2-logrotate + unit pm2-root) dimatikan kalau tidak memegang app lain"
   confirm FINALIZE
   log "F1. [ROOT] app bmtm keluar dari PM2 root"
   pm2_root delete bmtm-api bmtm-lab-worker bmtm-web
@@ -677,8 +678,22 @@ print(" ".join(p["name"] for p in json.load(sys.stdin) if p["name"].startswith("
       "Folder lama diarsipkan di $archive (finalize $(ts))." "Panduan: crypto-screener/docs/ops/migrasi-user-bmtm.md" \
       > "$OLD/BMTM-SUDAH-PINDAH.txt"
   fi
+  log "F4. [ROOT] PM2 root dimatikan kalau isinya tinggal pm2-logrotate (unit pm2-root dinonaktifkan)"
+  local others=""
+  [ $DRY = 1 ] || others=$(PM2_HOME=$OLD_PM2 pm2 jlist 2>/dev/null | "$PY" -c 'import json,sys
+print(" ".join(p["name"] for p in json.load(sys.stdin) if p["name"] not in ("pm2-logrotate", "bmtm-api", "bmtm-lab-worker", "bmtm-web")))' || echo "?")
+  if [ -n "$others" ]; then
+    warn "PM2 root masih memegang: $others. PM2 root TIDAK dimatikan; cek dulu siapa pemiliknya."
+  else
+    pm2_root uninstall pm2-logrotate || warn "pm2-logrotate root gagal di-uninstall"
+    pm2_root save
+    if [ -e /etc/systemd/system/pm2-root.service ]; then
+      run systemctl disable pm2-root
+    fi
+    pm2_root kill || warn "daemon PM2 root gagal dihentikan"
+  fi
   set_state finalized
-  log "finalize selesai. Root PM2 tidak lagi memegang app BMTM; pm2-root/pm2-logrotate root dibiarkan."
+  log "finalize selesai. Root PM2 tidak lagi memegang app BMTM, pm2-logrotate root dilepas, unit pm2-root nonaktif."
 }
 
 # ---- status ------------------------------------------------------------------------------------

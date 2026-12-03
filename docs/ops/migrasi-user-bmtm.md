@@ -149,8 +149,9 @@ bash ops/migrate-to-user.sh finalize       # root; ketik FINALIZE
 Finalize menghapus ketiga app dari PM2 root (lalu `pm2 save`). Folder lama di `/root` diarsipkan ke
 `/var/backups/bmtm-migrate/root-bmtm-<tanggal>.tar.gz`, tanpa venv, `node_modules`, dan `.next`.
 Arsip itu dicek dulu; kalau lolos, folder lama dihapus. Log PM2 lama dan alat lama di
-`/usr/local/bin` disimpan, dan `/root/BMTM-SUDAH-PINDAH.txt` ditinggalkan sebagai penunjuk. Sesudah
-finalize, rollback lewat skrip sudah tidak bisa.
+`/usr/local/bin` disimpan, dan `/root/BMTM-SUDAH-PINDAH.txt` ditinggalkan sebagai penunjuk. Terakhir,
+kalau PM2 root tidak memegang app lain, pm2-logrotate root dilepas, unit `pm2-root` dinonaktifkan, dan
+daemon PM2 root dihentikan. Sesudah finalize, rollback lewat skrip sudah tidak bisa.
 
 ## 7. Yang tetap butuh root (lewat Andra)
 
