@@ -1,34 +1,39 @@
 #!/bin/bash
-# add_team_ssh_key — pasang public key SSH (ed25519) anggota tim BMTM untuk login root.
+# add_team_ssh_key — pasang public key SSH (ed25519) anggota tim BMTM untuk login sebagai user bmtm.
 #
 #   bash ops/add_team_ssh_key.sh <nama> <file.pub | ->            cek saja (dry-run)
 #   bash ops/add_team_ssh_key.sh <nama> <file.pub | -> --apply    backup, lalu tambahkan
 #   bash ops/add_team_ssh_key.sh --list                           key aktif: fingerprint + komentar
 #
-# - Hanya MENAMBAH satu baris di akhir /root/.ssh/authorized_keys. Baris lain (termasuk yang
-#   dinonaktifkan dengan '#' atau dikelola panel Hostinger) tidak diubah.
+# - Hanya MENAMBAH satu baris di akhir $BMTM_HOME/.ssh/authorized_keys (user bmtm, BMTM_HOME
+#   default /srv/bmtm). Baris lain (termasuk yang dinonaktifkan dengan '#') tidak diubah.
 # - Idempotent: key yang sudah aktif tidak ditambah lagi (exit 0, tanpa perubahan).
-# - Sebelum menulis, file disalin ke /root/backups/ssh-<UTC>.<acak>/authorized_keys.
+# - Sebelum menulis, file disalin ke $BMTM_HOME/backups/ssh-<UTC>.<acak>/authorized_keys.
 #   Kalau cek sesudah menulis gagal, file dikembalikan dari backup.
-# - Tidak mengubah sshd_config: password root tetap aktif sampai tim memutuskan
-#   (matikan lewat ops/vps-hardening.sh ssh setelah key semua anggota lolos tes).
+# - Boleh dijalankan oleh user bmtm atau root; hasilnya selalu milik bmtm (.ssh 700, file 600).
+#   Path di luar BMTM_HOME ditolak. Tidak mengubah sshd_config.
 # - Tidak pernah mencetak isi key; yang ditampilkan hanya fingerprint dan komentar.
 #
 # Opsi: --allow-disabled  izinkan key yang pernah dinonaktifkan ('#') dipasang lagi.
 # Pelaku tercatat di komentar key: BMTM_DEPLOYER=andra bash ops/add_team_ssh_key.sh ...
-# Uji lokal tanpa root: BMTM_AUTHORIZED_KEYS, BMTM_BACKUP_DIR, BMTM_SSH_LOCK (path lain).
+# Uji lokal: BMTM_HOME=<folder uji> BMTM_USER=$(id -un) BMTM_AUTHORIZED_KEYS=<folder uji>/.ssh/authorized_keys
+# (BMTM_BACKUP_DIR, BMTM_SSH_LOCK juga bisa diganti, tetapi harus di dalam BMTM_HOME).
 set -euo pipefail
 
-AK=${BMTM_AUTHORIZED_KEYS:-/root/.ssh/authorized_keys}
-BACKUPS=${BMTM_BACKUP_DIR:-/root/backups}
-LOCK=${BMTM_SSH_LOCK:-/run/bmtm-ssh-keys.lock}
+BMTM_HOME=${BMTM_HOME:-/srv/bmtm}; BMTM_HOME=${BMTM_HOME%/}
+BMTM_USER=${BMTM_USER:-bmtm}
+AK=${BMTM_AUTHORIZED_KEYS:-$BMTM_HOME/.ssh/authorized_keys}
+BACKUPS=${BMTM_BACKUP_DIR:-$BMTM_HOME/backups}
+LOCK=${BMTM_SSH_LOCK:-$AK.lock}
 HOST=${BMTM_HOST:-72.60.201.108}
 TAG=bmtm-team
 
 die()   { echo "GAGAL: $*" >&2; exit 1; }
 warn()  { echo "PERINGATAN: $*" >&2; }
 usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-who()   { echo "${SUDO_USER:-${BMTM_DEPLOYER:-$(logname 2>/dev/null || echo root)}}" | tr -cd 'A-Za-z0-9._-'; }
+who()   { echo "${SUDO_USER:-${BMTM_DEPLOYER:-$(logname 2>/dev/null || id -un)}}" | tr -cd 'A-Za-z0-9._-'; }
+# Dijalankan root: semua yang dibuat/diubah tetap milik user bmtm.
+own()   { [ "$IS_ROOT" = 1 ] || return 0; chown "$BMTM_USER:" "$@"; }
 # Komentar bisa memuat key lain (baris yang menempel); sensor sebelum dicetak.
 mask()  { LC_ALL=C tr -cd '[:print:]\n' | sed -E 's#AAAA[A-Za-z0-9+/=]{16,}#<key>#g'; }
 
@@ -47,7 +52,23 @@ for a in "$@"; do
   esac
 done
 
-if [ -z "${BMTM_AUTHORIZED_KEYS:-}" ] && [ "$(id -u)" != 0 ]; then die "jalankan sebagai root"; fi
+IS_ROOT=0; [ "$(id -u)" = 0 ] && IS_ROOT=1
+if [ -z "${BMTM_AUTHORIZED_KEYS:-}" ] && [ $IS_ROOT = 0 ] && [ "$(id -un)" != "$BMTM_USER" ]; then
+  die "jalankan sebagai user $BMTM_USER (atau root)"
+fi
+case $BMTM_HOME in /*/*) ;; *) die "BMTM_HOME tidak valid: '$BMTM_HOME'" ;; esac
+for p in "$BMTM_HOME" "$AK" "$BACKUPS" "$LOCK"; do
+  case $p in *..*) die "path tidak valid: $p" ;; esac
+done
+for p in "$AK" "$BACKUPS" "$LOCK"; do
+  case $p in "$BMTM_HOME"/*) ;; *) die "$p di luar BMTM_HOME ($BMTM_HOME); tidak ada yang diubah" ;; esac
+done
+[ -d "$BMTM_HOME" ] || die "$BMTM_HOME tidak ada (buat user bmtm dulu: ops/migrate-to-user.sh prepare)"
+# sshd membaca ~/.ssh/authorized_keys milik user bmtm: home user itu harus BMTM_HOME.
+if [ -z "${BMTM_AUTHORIZED_KEYS:-}" ] && command -v getent >/dev/null; then
+  h=$(getent passwd "$BMTM_USER" | cut -d: -f6) || die "user $BMTM_USER belum ada"
+  [ "$h" = "$BMTM_HOME" ] || die "home user $BMTM_USER adalah '$h', bukan $BMTM_HOME"
+fi
 command -v ssh-keygen >/dev/null || die "ssh-keygen tidak ada"
 
 if [ $LIST = 1 ]; then
@@ -102,8 +123,11 @@ case $(printf '%s' "${kcomment:-}" | tr '[:upper:]' '[:lower:]') in
 esac
 
 # ---- 2. Cek terhadap authorized_keys (di dalam lock kalau --apply) ----
+if [ $APPLY = 1 ] && [ ! -d "$(dirname "$AK")" ]; then
+  (umask 077; mkdir -p "$(dirname "$AK")"); own "$(dirname "$AK")"
+fi
 if [ $APPLY = 1 ] && command -v flock >/dev/null 2>&1; then
-  exec 9>"$LOCK"; flock -n 9 || die "proses lain sedang mengubah authorized_keys"
+  exec 9>"$LOCK"; own "$LOCK"; flock -n 9 || die "proses lain sedang mengubah authorized_keys"
 fi
 touch_ak=0; [ -e "$AK" ] || touch_ak=1
 if [ $touch_ak = 0 ]; then
@@ -136,12 +160,12 @@ if [ $APPLY = 0 ]; then
 fi
 
 # ---- 3. Backup, tambah satu baris, cek, pulihkan kalau gagal ----
-mkdir -p "$BACKUPS"
-BK=$(mktemp -d "$BACKUPS/ssh-$(date -u +%Y%m%dT%H%M%SZ).XXXX")
+[ -d "$BACKUPS" ] || { mkdir -p "$BACKUPS"; own "$BACKUPS"; }
+BK=$(mktemp -d "$BACKUPS/ssh-$(date -u +%Y%m%dT%H%M%SZ).XXXX"); own "$BK"
+chmod 700 "$(dirname "$AK")"
 if [ $touch_ak = 1 ]; then
-  mkdir -p "$(dirname "$AK")"; chmod 700 "$(dirname "$AK")"
-  (umask 077; : > "$AK")
-  echo "(file baru: $AK)" > "$BK/BELUM-ADA"
+  (umask 077; : > "$AK"); own "$AK"
+  echo "(file baru: $AK)" > "$BK/BELUM-ADA"; own "$BK/BELUM-ADA"
 else
   cp -p "$AK" "$BK/authorized_keys"
   cmp -s "$AK" "$BK/authorized_keys" || die "backup tidak sama dengan aslinya; tidak ada yang diubah"
@@ -155,7 +179,7 @@ restore() {
 # Baris terakhir tanpa newline akan menempel ke key baru dan merusak keduanya.
 if [ -s "$AK" ] && [ -n "$(tail -c 1 "$AK")" ]; then printf '\n' >> "$AK"; fi
 printf '%s\n' "$NEWLINE" >> "$AK"
-chmod 600 "$AK"
+chmod 600 "$AK"; own "$AK"
 
 if [ -f "$BK/authorized_keys" ]; then
   size=$(wc -c < "$BK/authorized_keys" | tr -d ' ')
@@ -166,4 +190,4 @@ printf '%s\n' "$after" | grep -qF " $fp " || restore "key baru tidak terbaca ole
 [ "$(printf '%s\n' "$after" | awk 'NF' | wc -l | tr -d ' ')" = $((before + 1)) ] || restore "jumlah key aktif tidak bertambah tepat 1"
 
 echo "OK: key $NAME dipasang ($fp). Key aktif sekarang: $((before + 1)). Backup: $BK"
-echo "Minta $NAME tes dari laptopnya: ssh -o PreferredAuthentications=publickey root@$HOST echo BMTM-OK"
+echo "Minta $NAME tes dari laptopnya: ssh -o PreferredAuthentications=publickey $BMTM_USER@$HOST echo BMTM-OK"
