@@ -45,7 +45,7 @@ def test_scan_end_to_end_through_runner(conn, fake_source):
     row = store.get_row(conn, sid)
     out = store.public(row)
     assert out["status"] == "done" and out["finished_at"] is not None
-    assert out["progress"] == {"done": 6, "total": 6}
+    assert out["progress"] == {"done": 6, "total": 6, "eta_s": None}
     assert {r["symbol"] for r in out["results"]} == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"}
     assert out["errors"] == [{"symbol": "NEWUSDT", "message": "Data kurang dari 300 bar"}]
     r0 = out["results"][0]
@@ -104,7 +104,7 @@ def test_dead_job_marks_scan_error(conn):
 
 def test_universe_failure_ends_scan_with_message(conn):
     class Down(FakeSource):
-        def universe(self):
+        def universe(self, deadline=None):
             raise klines.SourceError("Daftar koin Binance belum bisa diambil. Coba lagi sebentar lagi.")
 
     sid, job_id = store.create_scan(conn, "u1", "4h", "top100", 400, SPEC)
@@ -176,3 +176,30 @@ def test_studio_never_imports_trading_at_runtime():
             "bad=[m for m in sys.modules if m.startswith('src.trading')]; print(bad); sys.exit(1 if bad else 0)")
     r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_scan_fetches_one_page_per_symbol_and_top200_is_cheaper(conn):
+    for universe, cap in (("top50", 1499), ("top200", 999)):
+        src = FakeSource()
+        sid, job_id = store.create_scan(conn, "u-" + universe, "4h", universe, 1500, SPEC)
+        scan.execute(conn, _claim(conn, job_id), src=src)
+        assert max(n for _, _, n in src.calls) <= cap
+        assert store.public(store.get_row(conn, sid))["status"] == "done"
+    assert klines.get_lane() == "interactive"                  # restored after the job
+
+
+def test_scan_progress_has_an_eta(conn):
+    sid, job_id = store.create_scan(conn, "u1", "4h", "top50", 400, SPEC)
+    _claim(conn, job_id)
+    store.mark_running(conn, sid, 50)
+    conn.execute("UPDATE studio_scans SET started_at=? WHERE id=?", ("2020-01-01T00:00:00.000000Z", sid))
+    store.write_progress(conn, sid, 10, [], [])
+    row = conn.execute("SELECT * FROM studio_scans WHERE id=?", (sid,)).fetchone()
+    prog = store.public(row)["progress"]
+    assert prog["done"] == 10 and prog["total"] == 50 and prog["eta_s"] > 0
+    import time as _t
+    started = _t.time() - 100
+    conn.execute("UPDATE studio_scans SET started_at=? WHERE id=?",
+                 (_t.strftime("%Y-%m-%dT%H:%M:%S.000000Z", _t.gmtime(started)), sid))
+    row = conn.execute("SELECT * FROM studio_scans WHERE id=?", (sid,)).fetchone()
+    assert store.public(row)["progress"]["eta_s"] == pytest.approx(400, abs=5)

@@ -158,11 +158,22 @@ def _sort_key(r: dict):
     return (has, since if since is not None else 10**9, -(r.get("quote_volume_24h") or 0.0))
 
 
+def _progress(row: sqlite3.Row) -> dict[str, Any]:
+    """done/total plus an honest ETA (seconds, from the pace so far; null until one symbol is done)."""
+    done, total = int(row["progress_done"] or 0), int(row["progress_total"] or 0)
+    eta = None
+    started = to_unix(row["started_at"])
+    if row["status"] == "running" and started and 0 < done < total:
+        elapsed = max(0.0, datetime.now(timezone.utc).timestamp() - started)
+        eta = int(round(elapsed / done * (total - done)))
+    return {"done": done, "total": total, "eta_s": eta}
+
+
 def public(row: sqlite3.Row, with_results: bool = True) -> dict[str, Any]:
     d: dict[str, Any] = {
         "scan_id": row["id"], "status": row["status"], "created_at": to_unix(row["created_at"]),
         "finished_at": to_unix(row["finished_at"]), "timeframe": row["timeframe"], "universe": row["universe"],
-        "bars": row["bars"], "progress": {"done": row["progress_done"], "total": row["progress_total"]},
+        "bars": row["bars"], "progress": _progress(row),
         "error": row["error"],
     }
     if with_results:

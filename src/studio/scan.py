@@ -12,14 +12,15 @@ from typing import Optional
 from src.lab import queue as q
 
 from . import store
-from .blocks import Ctx
-from .engine import scan_row, warmup_bars
+from . import klines
+from .engine import load_ctx, scan_row
 from .klines import SourceError, bmtm29, get_source
 from .spec import SpecError, normalize
 
 log = logging.getLogger("studio.scan")
 MIN_BARS = 300
-FETCH_CAP = 1500          # one kline page per symbol
+FETCH_CAP = 1499          # closed bars in ONE kline page (limit 1500 incl. the forming bar, weight 10)
+TOP200_FETCH_CAP = 999    # top200: one limit-1000 page (weight 5) keeps the 200-symbol scan cheap
 UNIVERSE_SIZES = {"top50": 50, "top100": 100, "top200": 200}
 
 
@@ -43,16 +44,32 @@ def resolve_universe(universe: str, src=None) -> list[dict]:
     return [{"symbol": u["symbol"], "quote_volume_24h": u.get("quote_volume_24h")} for u in uni[:n]]
 
 
-def scan_symbol(src, symbol: str, timeframe: str, bars: int, spec: dict) -> dict:
-    fetch = min(FETCH_CAP, bars + min(500, warmup_bars(spec, timeframe)))
-    df = src.klines(symbol, timeframe, fetch)
-    if df is None or len(df) < MIN_BARS:
+def fetch_cap(universe: str) -> int:
+    return TOP200_FETCH_CAP if universe == "top200" else FETCH_CAP
+
+
+def scan_symbol(src, symbol: str, timeframe: str, bars: int, spec: dict, universe: str = "top100") -> dict:
+    """One symbol: a single kline page (warm-up included; for long warm-ups the tested window
+    shrinks rather than costing a second request), plus higher-TF bars for htf_ema."""
+    cap = fetch_cap(universe)
+    shown = min(bars, cap)
+    ctx = load_ctx(src, symbol, timeframe, shown, spec, max_fetch=cap)
+    if ctx.n < MIN_BARS:
         raise SourceError(f"Data kurang dari {MIN_BARS} bar")
-    return scan_row(Ctx.from_df(df, timeframe), spec, bars)
+    return scan_row(ctx, spec, shown)
 
 
 def execute(conn, job: dict, src=None) -> Optional[dict]:
-    """Entry point from src.lab.runner."""
+    """Entry point from src.lab.runner. Uses the background weight lane (<= 200 of 300/min)."""
+    prev = klines.get_lane()
+    klines.set_lane("background")
+    try:
+        return _execute(conn, job, src)
+    finally:
+        klines.set_lane(prev)
+
+
+def _execute(conn, job: dict, src=None) -> Optional[dict]:
     store.ensure_schema(conn)
     scan_id = int(job["ref_id"])
     row = conn.execute("SELECT * FROM studio_scans WHERE id=?", (scan_id,)).fetchone()
@@ -82,7 +99,7 @@ def execute(conn, job: dict, src=None) -> Optional[dict]:
             return {"cancelled": True, "done": k - 1}
         sym = item["symbol"]
         try:
-            r = scan_symbol(src, sym, tf, bars, spec)
+            r = scan_symbol(src, sym, tf, bars, spec, row["universe"])
             results.append({"symbol": sym, "quote_volume_24h": item.get("quote_volume_24h"), **r})
         except SourceError as e:
             errors.append({"symbol": sym, "message": str(e)})
