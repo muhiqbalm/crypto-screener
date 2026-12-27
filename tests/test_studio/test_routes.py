@@ -214,3 +214,116 @@ def test_scan_create_caps_get_list_cancel(client_for):
 def test_scan_422(client_for, body, needle):
     r = client_for("u1").post("/api/v1/studio/scans", json=body)
     assert r.status_code == 422 and needle in r.json()["detail"]
+
+
+# ── /overlays (indicator drawings for the Pasar chart) ──────────────────
+
+OVL = {"symbol": "ETHUSDT", "timeframe": "4h", "bars": 400,
+       "blocks": [{"block": "ema_trend", "params": {"length": 50}}, {"block": "order_block", "params": {}},
+                  {"block": "rsi"}, {"block": "market_structure"}]}
+
+
+def test_overlays_auth_required(client_for):
+    assert client_for(None).post("/api/v1/studio/overlays", json=OVL).status_code == 401
+
+
+def test_overlays_happy_path_for_any_team_member(client_for, fake_source):
+    r = client_for("u-plain").post("/api/v1/studio/overlays", json=OVL)
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert set(b) == {"symbol", "timeframe", "candles", "overlays"}          # no trades / stats / equity
+    assert b["symbol"] == "ETHUSDT" and b["timeframe"] == "4h" and len(b["candles"]) == 400
+    assert set(b["overlays"]) == {"lines", "boxes", "markers"} and b["overlays"]["markers"] == []
+    lines = b["overlays"]["lines"]
+    assert "EMA 50" in {ln["label"] for ln in lines}
+    rsi = [ln for ln in lines if ln["pane"] == "lower"]
+    assert rsi and all(ln.get("group") for ln in rsi)
+    first_t = b["candles"][0]["t"]
+    assert all(p["t"] >= first_t for ln in lines for p in ln["points"])
+    assert all(bx["t1"] >= first_t for bx in b["overlays"]["boxes"])
+    sym, tf, bars = fake_source.calls[-1]
+    assert (sym, tf) == ("ETHUSDT", "4h") and bars > 400                       # + warm-up bars
+    assert b'": ' not in r.content[:2000]                                      # compact JSON bytes
+
+
+def test_overlays_match_run_overlays_for_the_same_blocks(client_for):
+    """Same block code as /run: an EMA line is identical whether drawn alone or inside a strategy."""
+    c = client_for("u1")
+    run = c.post("/api/v1/studio/run", json=RUN).json()
+    ovl = c.post("/api/v1/studio/overlays", json={"symbol": "ETHUSDT", "timeframe": "4h", "bars": 500,
+                                                  "blocks": [{"block": "ema_trend", "params": {"length": 50}}]})
+    assert ovl.status_code == 200, ovl.text
+    pick = lambda body: next(ln for ln in body["overlays"]["lines"] if ln["label"] == "EMA 50")  # noqa: E731
+    assert pick(ovl.json())["points"] == pick(run)["points"]
+    assert ovl.json()["candles"] == run["candles"]
+
+
+def test_overlays_empty_and_duplicate_blocks(client_for):
+    c = client_for("u1")
+    r = c.post("/api/v1/studio/overlays", json={**OVL, "blocks": []})
+    assert r.status_code == 200 and r.json()["overlays"]["lines"] == [] and len(r.json()["candles"]) == 400
+    r = c.post("/api/v1/studio/overlays", json={**OVL, "blocks": [{"block": "ema_trend"}, {"block": "ema_trend",
+                                                                    "params": {"length": 200}}]})
+    assert [ln["label"] for ln in r.json()["overlays"]["lines"]] == ["EMA 200"]   # same params = once
+
+
+def test_overlays_unknown_symbol_404(client_for):
+    r = client_for("u1").post("/api/v1/studio/overlays", json={**OVL, "symbol": "NOPEUSDT"})
+    assert r.status_code == 404 and "tidak ditemukan" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("body,needle", [
+    ({**OVL, "bars": 100}, "Jumlah bar minimal 200"),
+    ({**OVL, "bars": 4000}, "Jumlah bar maksimal 3000"),
+    ({**OVL, "timeframe": "1w"}, "Timeframe harus salah satu dari"),
+    ({k: v for k, v in OVL.items() if k != "blocks"}, "Indikator wajib diisi"),
+    ({**OVL, "blocks": {"block": "rsi"}}, "Indikator harus berupa daftar"),
+    ({**OVL, "strategy": {}}, "tidak dikenal"),
+    ({**OVL, "symbol": "???"}, "tidak valid"),
+    ({**OVL, "blocks": [{"block": "zzz"}]}, "blok 'zzz' tidak dikenal"),
+    ({**OVL, "blocks": [{"block": "volume_spike"}]}, "tidak punya gambar di chart"),
+    ({**OVL, "blocks": [{"block": "rsi", "signal": "x"}]}, "kolom tidak dikenal: signal"),
+    ({**OVL, "blocks": [{"block": "ema_trend", "params": {"length": 1}}]}, "harus di antara"),
+    ({**OVL, "blocks": [{"block": "ema_trend", "params": {"len": 9}}]}, "parameter tidak dikenal"),
+    ({**OVL, "blocks": [{"block": "macd", "params": {"fast": 30, "slow": 20}}]}, "EMA cepat harus lebih kecil"),
+    ({**OVL, "blocks": [{"block": "htf_ema", "params": {"htf": "4h"}}]}, "harus lebih besar dari timeframe chart"),
+    ({**OVL, "blocks": [{"block": "ema_trend", "params": {"length": n}} for n in range(10, 19)]}, "Maksimal 8"),
+])
+def test_overlays_422_messages_are_indonesian(client_for, body, needle):
+    r = client_for("u1").post("/api/v1/studio/overlays", json=body)
+    assert r.status_code == 422
+    assert isinstance(r.json()["detail"], str) and needle in r.json()["detail"], r.json()
+
+
+def test_overlays_share_the_run_limits(client_for, monkeypatch):
+    lim = studio_routes.limiter
+    lim.acquire("u1")
+    try:
+        r = client_for("u1").post("/api/v1/studio/overlays", json=OVL)
+        assert r.status_code == 429 and "masih berjalan" in r.json()["detail"]
+    finally:
+        lim.reset()
+    monkeypatch.setattr(studio_routes.limiter, "per_min", 2)
+    c = client_for("u2")
+    assert c.post("/api/v1/studio/run", json=RUN).status_code == 200
+    assert c.post("/api/v1/studio/overlays", json=OVL).status_code == 200
+    r = c.post("/api/v1/studio/overlays", json=OVL)
+    assert r.status_code == 429 and "per menit" in r.json()["detail"]
+
+
+def test_overlays_timeout_504(client_for, fake_source, monkeypatch):
+    monkeypatch.setattr(studio_routes, "RUN_TIMEOUT_S", 0.2)
+    fake_source.delay = 0.6
+    r = client_for("u1").post("/api/v1/studio/overlays", json=OVL)
+    assert r.status_code == 504 and "Indikator melewati batas" in r.json()["detail"]
+    assert studio_routes.limiter.running("u1") == 0
+    time.sleep(0.8)
+    monkeypatch.setattr(studio_routes, "RUN_TIMEOUT_S", 15.0)
+    fake_source.delay = 0.0
+
+
+def test_overlays_htf_block_fetches_the_higher_timeframe(client_for, fake_source):
+    r = client_for("u1").post("/api/v1/studio/overlays", json={
+        "symbol": "BTCUSDT", "timeframe": "1h", "bars": 300, "blocks": [{"block": "htf_ema", "params": {"htf": "1d"}}]})
+    assert r.status_code == 200, r.text
+    assert {c[1] for c in fake_source.calls} == {"1h", "1d"}
