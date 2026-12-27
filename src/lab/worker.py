@@ -46,7 +46,9 @@ PRIORITY_KINDS = ("watch_eval", "livecheck_cycle", "ledger_cycle", "shadow_cycle
 # Jobs that need the screener pipeline (pydantic-settings, ccxt) run under the worker's
 # own interpreter (screener venv) instead of the engine venv.
 # ai_factor_summary: the anthropic SDK is installed in the screener venv only (requirements.txt).
-SCREENER_VENV_KINDS = ("ledger_cycle", "ledger_backfill", "ai_factor_summary")
+# studio_scan: Studio strategi scanner (src/studio: pandas + ccxt public klines). It stays in the
+# normal lane (not FAST/PRIORITY), so it never delays the post-candle jobs.
+SCREENER_VENV_KINDS = ("ledger_cycle", "ledger_backfill", "ai_factor_summary", "studio_scan")
 
 
 def _child_preexec(nice: int, mem_mb: int) -> Callable[[], None]:

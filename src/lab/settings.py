@@ -96,7 +96,8 @@ class LabSettings:
 
 # Built-in per-type limits. Optimize on 15m/30m can legitimately need > 3 h
 # (15m since 2020 x 60 trials is ~3.4 h measured); a backtest never should.
-DEFAULT_JOB_TIMEOUTS = {"backtest": 3600, "optimize": 5 * 3600}
+# studio_scan: up to 200 symbols x one throttled kline page (300 weight/min) is ~7 min.
+DEFAULT_JOB_TIMEOUTS = {"backtest": 3600, "optimize": 5 * 3600, "studio_scan": 1800}
 
 
 def parse_timeouts(raw: str) -> dict[str, int]:
