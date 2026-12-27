@@ -46,7 +46,8 @@ class FakeEx:
 
 
 @pytest.fixture
-def src(lab_env):
+def src(lab_env, monkeypatch):
+    monkeypatch.setattr(klines, "NO_CACHE_AFTER_CLOSE_S", 0)     # tests may run right after a close
     s = klines.BinanceSource()
     s._ex = FakeEx()
     return s
@@ -113,3 +114,88 @@ def test_reuses_lab_parquet_cache_and_fetches_only_the_tail(src):
     assert len(out) == 600 and int(out["t"].iloc[-1]) == klines.last_closed_open("4h")
     assert [c["limit"] for c in src._ex.kline_calls] == [4]   # 3 missing + the forming bar
     assert out["c"].iloc[-4] == 1.5                           # older bars came from the parquet
+
+
+def test_one_request_for_up_to_1499_closed_bars(src):
+    df = src.klines("SOLUSDT", "1h", 1499)
+    assert len(df) == 1499 and [c["limit"] for c in src._ex.kline_calls] == [1500]
+
+
+def test_concurrent_cache_writes_never_corrupt_the_file(src):
+    import threading
+    errors = []
+
+    def worker(i):
+        try:
+            for _ in range(15):
+                src._write_cache("SOLUSDT", "4h", src._fetch_recent("SOLUSDT", "4h", 300 + i, None))
+                got = src._read_cache("SOLUSDT", "4h", 100)
+                assert got is None or len(got) == 100
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errors == []
+    assert len(src._read_cache("SOLUSDT", "4h", 100)) == 100
+    leftovers = [p.name for p in src._cache_path("SOLUSDT", "4h").parent.iterdir() if p.suffix == ".tmp"]
+    assert leftovers == []
+
+
+def test_corrupt_cache_file_is_dropped_and_refetched(src):
+    p = src._cache_path("SOLUSDT", "4h")
+    p.write_bytes(b"PK\x03\x04 definitely not a zip")
+    df = src.klines("SOLUSDT", "4h", 200)
+    assert len(df) == 200 and len(src._ex.kline_calls) == 1
+    assert src._read_cache("SOLUSDT", "4h", 200) is not None        # rewritten cleanly
+
+
+def test_bar_close_grace_and_no_cache_right_after_close(src, monkeypatch):
+    s = TF_SECONDS["1h"]
+    t0 = 1_800_000_000 // s * s
+    df = pd.DataFrame({"t": [t0 - s, t0], "o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0, "v": 1.0})
+    assert list(klines.drop_forming(df, "1h", now=t0 + s + 5)["t"]) == [t0 - s]       # closed 5 s ago: not yet
+    assert list(klines.drop_forming(df, "1h", now=t0 + s + 10)["t"]) == [t0 - s, t0]
+    assert klines.last_closed_open("1h", now=t0 + s + 5) == t0 - s
+    assert klines.last_closed_open("1h", now=t0 + s + 10) == t0
+    monkeypatch.setattr(klines, "NO_CACHE_AFTER_CLOSE_S", 30)
+    assert klines._fresh_close("1h", now=t0 + s + 20) is True
+    assert klines._fresh_close("1h", now=t0 + s + 45) is False
+    monkeypatch.setattr(klines, "_fresh_close", lambda tf, now=None: True)
+    src.klines("SOLUSDT", "1h", 50)
+    assert not src._cache_path("SOLUSDT", "1h").exists()
+
+
+def test_weekly_bars_are_monday_aligned():
+    t = klines.last_closed_open("1w", now=1_767_225_600 + 3 * 86400)   # Thu 2026-01-01 + 3 days
+    assert time.gmtime(t).tm_wday == 0 and time.gmtime(t).tm_hour == 0
+
+
+def test_background_lane_leaves_room_for_interactive_calls(lab_env, tmp_path):
+    p = tmp_path / "w.json"
+    klines.set_lane("background")
+    try:
+        for _ in range(20):
+            klines.acquire_weight(10, path=p)                          # 200: the background cap
+        with pytest.raises(klines.Busy):
+            klines.acquire_weight(10, deadline=time.monotonic() + 0.2, path=p)
+    finally:
+        klines.set_lane("interactive")
+    klines.acquire_weight(40, deadline=time.monotonic() + 0.2, path=p)   # a /run still fits
+    klines.acquire_weight(60, deadline=time.monotonic() + 0.2, path=p)
+    with pytest.raises(klines.Busy):
+        klines.acquire_weight(1, deadline=time.monotonic() + 0.2, path=p)
+
+
+def test_universe_honours_deadline_and_serves_stale_cache(src, monkeypatch):
+    src.universe()
+    monkeypatch.setattr(klines, "UNIVERSE_TTL_S", 0)                   # cache now "expired"
+    assert src.cached_universe() is None
+    def busy(*a, **k):
+        raise klines.Busy("ramai")
+    monkeypatch.setattr(klines, "acquire_weight", busy)
+    stale = src.universe(deadline=time.monotonic() + 0.1)
+    assert [s["symbol"] for s in stale["symbols"]] == ["ETHUSDT", "BTCUSDT", "ABCUSDT"]

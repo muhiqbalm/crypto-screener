@@ -6,7 +6,12 @@
 * Request weight is throttled to <= 300 per minute ACROSS processes (API + lab
   worker children) with a small flock-guarded ledger file, the same budget as
   ``src/lab/data_cache.py``.
-* Closed bars only: the still-forming last bar is dropped.
+* Interactive callers (/run) get the full budget; background callers (scan jobs,
+  ``set_lane("background")``) may only fill it up to 200, so a scan can never
+  starve the chart.
+* Closed bars only: a bar counts as closed 10 s after its close time; the
+  still-forming last bar is dropped. A page fetched within 30 s of a bar close is
+  not cached (Binance may still amend the just-closed bar).
 * Klines are cached per symbol/timeframe on disk until the next bar close. For the
   29 BMTM coins the Lab's parquet cache is reused when fresh (pyarrow needed; the
   missing tail is fetched and merged in memory, the Lab files are never written).
@@ -20,6 +25,7 @@ import json
 import logging
 import os
 import threading
+import tempfile
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -35,8 +41,12 @@ from .blocks import TF_SECONDS
 log = logging.getLogger("studio.klines")
 
 WEIGHT_PER_MIN = int(os.environ.get("LAB_STUDIO_WEIGHT_PER_MIN", "300"))
+BACKGROUND_WEIGHT_PER_MIN = int(os.environ.get("LAB_STUDIO_BG_WEIGHT_PER_MIN", "200"))
 UNIVERSE_TTL_S = 3600
-PAGE = 1500
+PAGE = 1500                  # one request, INCLUDING the forming bar (limit 1500 = weight 10)
+CLOSE_GRACE_S = 10           # a bar is closed only 10 s after its close time
+NO_CACHE_AFTER_CLOSE_S = 30  # don't cache a page fetched this soon after a bar close
+WEEK_OFFSET_S = 4 * 86400    # Binance weeks start Monday 00:00 UTC (epoch was a Thursday)
 COLUMNS = ["t", "o", "h", "l", "c", "v"]
 
 BMTM29_DEFAULT = (
@@ -59,7 +69,8 @@ class Busy(SourceError):
 
 
 class KlineSource(Protocol):
-    def universe(self) -> dict: ...
+    def universe(self, deadline: Optional[float] = None) -> dict: ...
+    def cached_universe(self, max_age_s: Optional[float] = None) -> Optional[dict]: ...
     def klines(self, symbol: str, timeframe: str, bars: int, deadline: Optional[float] = None) -> pd.DataFrame: ...
 
 
@@ -93,6 +104,18 @@ def studio_dir() -> Path:
 # ── weight throttle (cross-process) ─────────────────────────────────────
 
 _tlock = threading.Lock()
+_lane = "interactive"
+
+
+def set_lane(lane: str) -> None:
+    """``background`` (scan jobs) caps this process at BACKGROUND_WEIGHT_PER_MIN of the shared budget."""
+    global _lane
+    assert lane in ("interactive", "background")
+    _lane = lane
+
+
+def get_lane() -> str:
+    return _lane
 
 
 def kline_weight(limit: int) -> int:
@@ -108,8 +131,10 @@ def kline_weight(limit: int) -> int:
 def acquire_weight(weight: int, deadline: Optional[float] = None, budget: Optional[int] = None,
                    path: Optional[Path] = None) -> None:
     """Block until ``weight`` fits in the rolling 60 s budget; Busy if not before ``deadline``
-    (time.monotonic). The ledger lives in a json file under an exclusive flock."""
-    budget = budget or WEIGHT_PER_MIN
+    (time.monotonic). The ledger lives in a json file under an exclusive flock and counts every
+    caller; background callers only get BACKGROUND_WEIGHT_PER_MIN of it."""
+    if budget is None:
+        budget = BACKGROUND_WEIGHT_PER_MIN if _lane == "background" else WEIGHT_PER_MIN
     weight = min(weight, budget)
     path = path or (studio_dir() / "_weight.json")
     while True:
@@ -130,9 +155,7 @@ def acquire_weight(weight: int, deadline: Optional[float] = None, budget: Option
                 used = sum(e[1] for e in led)
                 if used + weight <= budget:
                     led.append([now, weight])
-                    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-                    tmp.write_text(json.dumps(led))
-                    os.replace(tmp, path)
+                    _atomic_write(path, json.dumps(led).encode())
                     return
                 acc, wait = used, 1.0
                 for ts, w in sorted(led):
@@ -145,6 +168,21 @@ def acquire_weight(weight: int, deadline: Optional[float] = None, budget: Option
         if deadline is not None and time.monotonic() + wait > deadline:
             raise Busy("Server sedang ramai mengambil data Binance. Coba lagi sebentar lagi.")
         time.sleep(min(wait, 5.0))
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Unique temp file in the same directory, then rename: concurrent writers never interleave."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ── frame helpers ────────────────────────────────────────────────────────
@@ -160,14 +198,22 @@ def _frame(rows: list) -> pd.DataFrame:
 
 def drop_forming(df: pd.DataFrame, timeframe: str, now: Optional[float] = None) -> pd.DataFrame:
     now = time.time() if now is None else now
-    return df[df["t"] + TF_SECONDS[timeframe] <= now].reset_index(drop=True)
+    return df[df["t"] + TF_SECONDS[timeframe] + CLOSE_GRACE_S <= now].reset_index(drop=True)
 
 
 def last_closed_open(timeframe: str, now: Optional[float] = None) -> int:
-    """Open time of the most recent CLOSED bar."""
+    """Open time of the most recent CLOSED bar (close time + grace already passed)."""
     s = TF_SECONDS[timeframe]
+    off = WEEK_OFFSET_S if timeframe == "1w" else 0
+    now = (time.time() if now is None else now) - CLOSE_GRACE_S
+    return int((now - off) // s) * s + off - s
+
+
+def _fresh_close(timeframe: str, now: Optional[float] = None) -> bool:
+    """True right after a bar close: the just-closed bar may still be amended, don't cache it."""
     now = time.time() if now is None else now
-    return int(now // s) * s - s
+    close = last_closed_open(timeframe, now) + TF_SECONDS[timeframe]
+    return now - close < NO_CACHE_AFTER_CLOSE_S
 
 
 # ── the real source ──────────────────────────────────────────────────────
@@ -183,30 +229,38 @@ class BinanceSource:
         with self._lock:
             if self._ex is None:
                 import ccxt  # type: ignore
-                self._ex = ccxt.binanceusdm({"enableRateLimit": True, "timeout": 15000})  # public only
+                self._ex = ccxt.binanceusdm({"enableRateLimit": True, "timeout": 10000})  # public only
             return self._ex
 
     # universe
-    def universe(self) -> dict:
-        p = studio_dir() / "universe.json"
+    def cached_universe(self, max_age_s: Optional[float] = None) -> Optional[dict]:
+        """The cached universe if it is younger than ``max_age_s`` (default 1 h); never fetches."""
+        max_age_s = UNIVERSE_TTL_S if max_age_s is None else max_age_s
         try:
-            cached = json.loads(p.read_text())
-            if time.time() - cached["updated_at"] < UNIVERSE_TTL_S:
+            cached = json.loads((studio_dir() / "universe.json").read_text())
+            if time.time() - cached["updated_at"] < max_age_s:
                 return cached
         except (OSError, ValueError, KeyError, TypeError):
-            cached = None
+            pass
+        return None
+
+    def universe(self, deadline: Optional[float] = None) -> dict:
+        fresh = self.cached_universe()
+        if fresh is not None:
+            return fresh
+        stale = self.cached_universe(max_age_s=float("inf"))
         try:
             ex = self._exchange()
-            acquire_weight(1)
+            acquire_weight(1, deadline)
             info = ex.fapiPublicGetExchangeInfo()
-            acquire_weight(40)
+            acquire_weight(40, deadline)
             tick = ex.fapiPublicGetTicker24hr()
-        except Busy:
-            raise
         except Exception as e:  # noqa: BLE001
             log.warning("studio universe fetch failed: %s", e)
-            if cached:
-                return cached
+            if stale:
+                return stale
+            if isinstance(e, SourceError):
+                raise
             raise SourceError("Daftar koin Binance belum bisa diambil. Coba lagi sebentar lagi.") from e
         ok = {s["symbol"] for s in info.get("symbols", [])
               if s.get("status") == "TRADING" and s.get("quoteAsset") == "USDT"
@@ -216,9 +270,7 @@ class BinanceSource:
         syms = sorted(ok, key=lambda s: -vol.get(s, 0.0))
         out = {"updated_at": int(time.time()),
                "symbols": [{"symbol": s, "quote_volume_24h": vol.get(s, 0.0), "in_bmtm29": s in b29} for s in syms]}
-        tmp = p.with_name(f"universe.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(out))
-        os.replace(tmp, p)
+        _atomic_write(studio_dir() / "universe.json", json.dumps(out).encode())
         return out
 
     # klines
@@ -238,8 +290,9 @@ class BinanceSource:
             raise SourceError(f"Gagal mengambil candle {symbol} dari Binance. Coba lagi sebentar lagi.") from e
 
     def _fetch_recent(self, symbol: str, timeframe: str, bars: int, deadline: Optional[float]) -> pd.DataFrame:
-        """The last ``bars`` closed bars (paged backwards, newest page first)."""
-        need = bars + 1                         # + the forming bar that is dropped
+        """The last ``bars`` closed bars, paged backwards (newest page first). The first page counts
+        the forming bar, so up to 1499 closed bars cost exactly one request."""
+        need = bars + 1
         rows: list = []
         end_ms = None
         while need > 0:
@@ -293,10 +346,19 @@ class BinanceSource:
 
     def _read_cache(self, symbol: str, timeframe: str, bars: int) -> Optional[pd.DataFrame]:
         p = self._cache_path(symbol, timeframe)
+        if not p.exists():
+            return None
         try:
             with np.load(p) as z:
-                a = z["a"]
-        except (OSError, ValueError, KeyError):
+                a = np.asarray(z["a"], dtype=float)
+            if a.ndim != 2 or a.shape[1] != len(COLUMNS):
+                raise ValueError("bad shape")
+        except Exception as e:  # noqa: BLE001 - corrupt/partial file: drop it and refetch
+            log.warning("studio kline cache %s unreadable (%s); refetching", p.name, e)
+            try:
+                p.unlink()
+            except OSError:
+                pass
             return None
         if len(a) < bars or int(a[-1, 0]) != last_closed_open(timeframe):
             return None                                   # short, or a newer bar has closed since
@@ -305,17 +367,15 @@ class BinanceSource:
         return df
 
     def _write_cache(self, symbol: str, timeframe: str, df: pd.DataFrame) -> None:
-        if not len(df):
+        if not len(df) or _fresh_close(timeframe):
             return
-        p = self._cache_path(symbol, timeframe)
-        a = df[COLUMNS].to_numpy(dtype=float)
-        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp.npz")
+        import io
+        buf = io.BytesIO()
+        np.savez(buf, a=df[COLUMNS].to_numpy(dtype=float))
         try:
-            np.savez(tmp, a=a)
-            os.replace(tmp, p)
+            _atomic_write(self._cache_path(symbol, timeframe), buf.getvalue())
         except OSError as e:
             log.warning("studio kline cache write failed: %s", e)
-            tmp.unlink(missing_ok=True)
 
     def klines(self, symbol: str, timeframe: str, bars: int, deadline: Optional[float] = None) -> pd.DataFrame:
         if timeframe not in TF_SECONDS:
