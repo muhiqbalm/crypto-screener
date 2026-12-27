@@ -34,7 +34,9 @@ def _run(o, h, l, c, long_at=(), short_at=(), sl=("percent", 2.0), tp=("percent"
     n = len(c)
     le, se = _sig(n, long_at), _sig(n, short_at)
     nan = np.full(n, np.nan)
-    return bt.run(o, h, l, c, le, se, le, se, ex, costs, np.ones(n), nan, nan, start)
+    trades, eq, worst = bt.run(o, h, l, c, le, se, le, se, ex, costs, np.ones(n), nan, nan, start)
+    _run.worst = worst
+    return trades, eq
 
 
 def test_fill_at_next_open_plus_slippage_and_fees_both_sides():
@@ -165,3 +167,24 @@ def test_swing_stop_beyond_last_confirmed_swing_with_atr_buffer_and_fallback():
     assert sl == pytest.approx(111.0)
     sl, _ = bt._stops(1, 90.0, 2, ex, atr, lows, highs)                  # swing above entry -> 1.5 ATR
     assert sl == pytest.approx(87.0)
+
+
+def test_max_drawdown_includes_intrabar_adverse_move():
+    o, h, l, c = _bars()
+    l[5] = 98.5                                          # dips 1.5% inside bar 5, closes flat
+    trades, eq = _run(o, h, l, c, long_at=[2], sl=("percent", 5.0), tp=None)
+    worst = _run.worst
+    st_close = bt.stats(trades, eq, 0)
+    st = bt.stats(trades, eq, 0, worst)
+    assert st_close["max_drawdown_pct"] < 0.5
+    assert st["max_drawdown_pct"] == pytest.approx((100 - worst[5]) / 100 * 100, abs=0.01)
+    assert st["max_drawdown_pct"] > 1.5
+
+
+def test_drawdown_on_stop_bar_uses_the_stop_fill_not_the_low():
+    o, h, l, c = _bars()
+    l[5] = 80.0                                          # stop at -2% is hit; the low is far below
+    trades, eq = _run(o, h, l, c, long_at=[2])
+    st = bt.stats(trades, eq, 0, _run.worst)
+    assert trades[0].exit_reason == "sl"
+    assert st["max_drawdown_pct"] == pytest.approx(-trades[0].pnl_frac * 100, abs=0.01)

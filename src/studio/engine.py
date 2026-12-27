@@ -13,8 +13,10 @@ import numpy as np
 
 from . import backtest as bt
 from . import indicators as ind
-from .blocks import BLOCKS, Ctx, Result, pkey
+from .blocks import BLOCKS, Ctx, Result, htf_bars_needed, pkey
 from .spec import used_blocks
+
+INVALID_WARN_FRAC = 0.10       # warn when a condition is undefined on > 10% of the shown bars
 
 MIN_TRADES = 30
 EXIT_TEXT = {"tp": "TP", "sl": "SL", "opposite": "Balik arah", "max_bars": "Batas bar", "end": "Akhir data"}
@@ -22,10 +24,32 @@ EXIT_TEXT = {"tp": "TP", "sl": "SL", "opposite": "Balik arah", "max_bars": "Bata
 
 def warmup_bars(spec: dict, timeframe: str) -> int:
     """Bars the used blocks need before their first meaningful value."""
-    w = 2 * bt.SWING_SL_LEN + 15   # ATR 14 + swing stop pivots
+    w = 3 * 14 + 3   # ATR 14 (3x length to settle the RMA seed) + swing stop pivots
     for bid, params in used_blocks(spec):
         w = max(w, int(BLOCKS[bid].warmup(params, timeframe)))
     return w
+
+
+def htf_needs(spec: dict, timeframe: str, chart_bars: int) -> dict[str, int]:
+    """{higher timeframe: bars to fetch} for every htf_ema in the spec."""
+    out: dict[str, int] = {}
+    for bid, params in used_blocks(spec):
+        if bid == "htf_ema":
+            out[params["htf"]] = max(out.get(params["htf"], 0), htf_bars_needed(params, timeframe, chart_bars))
+    return out
+
+
+def load_ctx(src, symbol: str, timeframe: str, display_bars: int, spec: dict,
+             deadline: Optional[float] = None, max_fetch: Optional[int] = None) -> Ctx:
+    """Fetch the chart bars (+ warm-up) and any higher-TF bars the spec needs."""
+    fetch = display_bars + warmup_bars(spec, timeframe)
+    if max_fetch:
+        fetch = min(fetch, max_fetch)
+    df = src.klines(symbol, timeframe, fetch, deadline)
+    htf = {}
+    for h, n in htf_needs(spec, timeframe, max(len(df), 1)).items():
+        htf[h] = src.klines(symbol, h, n, deadline)
+    return Ctx.from_df(df, timeframe, htf)
 
 
 def reason_label(cond: dict) -> str:
@@ -49,6 +73,7 @@ class Evaluation:
     short_entry: np.ndarray
     trades: list
     equity: np.ndarray
+    equity_worst: np.ndarray
     start: int
     display_start: int
     stats: dict
@@ -93,13 +118,14 @@ def evaluate(ctx: Ctx, spec: dict, display_bars: Optional[int] = None,
     long_entry = long_raw & tradable & (d in ("long", "both"))
     short_entry = short_raw & tradable & (d in ("short", "both"))
     ph, pl, _, _ = ind.pivots(ctx.h, ctx.l, bt.SWING_SL_LEN)
-    trades, eq = bt.run(ctx.o, ctx.h, ctx.l, ctx.c, long_entry, short_entry, long_raw & tradable,
+    trades, eq, worst = bt.run(ctx.o, ctx.h, ctx.l, ctx.c, long_entry, short_entry, long_raw & tradable,
                         short_raw & tradable, spec["exit"], spec["costs"], ctx.atr(14),
                         ind.last_confirmed(pl), ind.last_confirmed(ph), start)
-    st = bt.stats(trades, eq, ds)
+    st = bt.stats(trades, eq, ds, worst)
     st.update({"from_t": int(ctx.t[ds]) if n else None, "to_t": int(ctx.t[-1]) if n else None,
                "bars": int(n - ds)})
-    return Evaluation(ctx, results, long_raw, short_raw, long_entry, short_entry, trades, eq, start, ds, st, spec)
+    return Evaluation(ctx, results, long_raw, short_raw, long_entry, short_entry, trades, eq, worst, start, ds,
+                      st, spec)
 
 
 def signal_now(ev: Evaluation) -> Optional[dict]:
@@ -144,6 +170,19 @@ def warnings(ev: Evaluation) -> list[str]:
             arr = ev.results[key[:2]].signals[c["signal"]]
             if not (arr & tradable).any():
                 out.append(f"Sinyal '{reason_label(c)}' tidak pernah muncul di periode ini.")
+    shown = max(1, ev.ctx.n - ev.display_start)
+    warned_blocks = set()
+    active = {(c["block"], tuple(sorted(c["params"].items())))
+              for side in ("long", "short") if ev.spec["direction"] in (side, "both")
+              for c in ev.spec[f"entry_{side}"] + ev.spec[f"filters_{side}"]}
+    for (bid, params), res in ev.results.items():
+        if res.valid is None or bid in warned_blocks or (bid, params) not in active:
+            continue
+        bad = int((~res.valid[ev.display_start:]).sum())
+        if bad / shown > INVALID_WARN_FRAC:
+            warned_blocks.add(bid)
+            out.append(f"Indikator {BLOCKS[bid].name} belum terbentuk di {bad / shown * 100:.0f}% bar yang "
+                       "ditampilkan (data kurang panjang), jadi syaratnya tidak terpenuhi di sana.")
     wins = [t.pnl_frac for t in ev.trades if t.pnl_frac > 0]
     if n_tr >= 3 and wins and sum(wins) > 0 and max(wins) > 0.5 * sum(wins) and st["total_return_pct"] > 0:
         out.append("Lebih dari separuh profit datang dari satu trade: hasilnya rapuh.")

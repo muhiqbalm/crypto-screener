@@ -8,6 +8,9 @@
   and, when that side is allowed, opens the other way at the same open.
 * SL and TP touched in the same bar -> the SL is assumed (conservative).
 * A position still open on the last bar is closed at its close (exit_reason "end").
+* The equity curve is marked at each close; a second "worst" series marks open positions
+  at the bar's adverse extreme (low for longs, high for shorts, or the stop fill), so the
+  max drawdown includes intrabar moves.
 """
 from __future__ import annotations
 
@@ -75,16 +78,18 @@ def run(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
         long_entry: np.ndarray, short_entry: np.ndarray,
         long_signal: np.ndarray, short_signal: np.ndarray,
         exit_cfg: dict, costs: dict, atr: np.ndarray,
-        swing_low: np.ndarray, swing_high: np.ndarray, start: int) -> tuple[list[Trade], np.ndarray]:
+        swing_low: np.ndarray, swing_high: np.ndarray, start: int
+        ) -> tuple[list[Trade], np.ndarray, np.ndarray]:
     """Simulate from bar ``start``. ``*_entry`` are the (direction-filtered) entry signals;
     ``*_signal`` the raw side signals used for the opposite-signal exit.
-    Returns (trades, equity per bar; 100 before the first trade)."""
+    Returns (trades, equity at each close, worst intrabar equity); both 100 before the first trade."""
     n = len(c)
     fee = costs["fee_bps"] / 1e4
     slip = costs["slippage_bps"] / 1e4
     use_opp, max_bars = exit_cfg["opposite_signal"], exit_cfg["max_bars"]
     trades: list[Trade] = []
     eq = np.full(n, 100.0)
+    worst = np.full(n, 100.0)
     eq_closed = 100.0
     pos: Optional[Trade] = None
     pend_exit: Optional[str] = None
@@ -114,9 +119,17 @@ def run(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
         pend_exit, pend_enter = None, 0
 
         # 2) resting SL / TP inside this bar (SL first when both are touched)
+        worst_i = eq_closed
         if pos is not None:
             s, sl, tp = pos.side, pos.sl, pos.tp
+            e = pos.entry_price
+            adverse = l[i] if s > 0 else h[i]
             if s * (o[i] - sl) <= 0:                        # gapped through the stop
+                adverse = o[i] * (1 - s * slip)
+            elif (l[i] <= sl) if s > 0 else (h[i] >= sl):
+                adverse = sl * (1 - s * slip)
+            worst_i = eq_closed * (1 + s * (adverse - e) / e - fee * (1 + adverse / e))
+            if s * (o[i] - sl) <= 0:
                 close(pos, i, o[i] * (1 - s * slip), "sl")
                 pos = None
             elif (l[i] <= sl) if s > 0 else (h[i] >= sl):
@@ -148,21 +161,28 @@ def run(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
             eq[i] = eq_closed * (1 + pos.side * (c[i] - e) / e - fee)
         else:
             eq[i] = eq_closed
+        worst[i] = min(worst_i, eq[i])
 
     if pos is not None:
         px = c[n - 1] * (1 - pos.side * slip)
         close(pos, n - 1, float(px), "end")
         eq[n - 1] = eq_closed
-    return trades, eq
+        worst[n - 1] = min(worst[n - 1], eq_closed)
+    return trades, eq, worst
 
 
-def stats(trades: list[Trade], eq: np.ndarray, start: int) -> dict:
-    """Summary numbers (percent values rounded to 2 decimals)."""
+def stats(trades: list[Trade], eq: np.ndarray, start: int, worst: Optional[np.ndarray] = None) -> dict:
+    """Summary numbers (percent values rounded to 2 decimals). Max drawdown runs from the
+    highest close-marked equity to the worst intrabar equity after it."""
     pnl = np.array([tr.pnl_frac * 100 for tr in trades], dtype=float)
     rs = [tr.r_multiple for tr in trades if tr.r_multiple is not None]
     seg = eq[start:] if len(eq) > start else eq[-1:]
-    peak = np.maximum.accumulate(seg)
-    dd = float(np.max((peak - seg) / peak) * 100) if len(seg) else 0.0
+    low = seg if worst is None else (worst[start:] if len(worst) > start else worst[-1:])
+    dd = 0.0
+    if len(seg):
+        peak = np.maximum.accumulate(seg)
+        prev = np.maximum.accumulate(np.concatenate([seg[:1], seg[:-1]]))   # peak BEFORE this bar
+        dd = float(max(np.max((peak - seg) / peak), np.max((prev - low) / prev)) * 100)
     wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
     gross_loss = float(-losses.sum())
     if not len(pnl):

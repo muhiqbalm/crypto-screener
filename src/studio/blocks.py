@@ -56,6 +56,7 @@ class Ctx:
     c: np.ndarray
     v: np.ndarray
     timeframe: str
+    htf: dict = field(default_factory=dict)        # {"1d": DataFrame(t, c)} closed higher-TF bars
     _cache: dict = field(default_factory=dict)
 
     @property
@@ -75,10 +76,10 @@ class Ctx:
         return self._cache[key]
 
     @classmethod
-    def from_df(cls, df, timeframe: str) -> "Ctx":
+    def from_df(cls, df, timeframe: str, htf: Optional[dict] = None) -> "Ctx":
         f = lambda col: df[col].to_numpy(dtype=float)  # noqa: E731
         return cls(t=df["t"].to_numpy(dtype=np.int64), o=f("o"), h=f("h"), l=f("l"), c=f("c"), v=f("v"),
-                   timeframe=timeframe)
+                   timeframe=timeframe, htf=dict(htf or {}))
 
 
 @dataclass
@@ -86,6 +87,7 @@ class Result:
     signals: dict[str, np.ndarray]
     lines: list[dict] = field(default_factory=list)     # {id,label,pane,group?, values | segment}
     boxes: list[dict] = field(default_factory=list)     # {id,label,kind,i1,i2,top,bottom}
+    valid: Optional[np.ndarray] = None                  # bars where the indicator is defined (None: all)
 
 
 @dataclass(frozen=True)
@@ -179,14 +181,14 @@ def _c_ema_cross(ctx: Ctx, p: dict) -> Result:
     f, s = ctx.ema(p["fast"]), ctx.ema(p["slow"])
     sig = {"cross_up": ind.cross_over(f, s), "cross_down": ind.cross_under(f, s),
            "fast_above": ind.gt(f, s), "fast_below": ind.lt(f, s)}
-    return Result(sig, lines=[_line("ema_cross", p, "fast", f"EMA {p['fast']}", f),
+    return Result(sig, valid=~np.isnan(s), lines=[_line("ema_cross", p, "fast", f"EMA {p['fast']}", f),
                               _line("ema_cross", p, "slow", f"EMA {p['slow']}", s)])
 
 
 def _c_ema_trend(ctx: Ctx, p: dict) -> Result:
     e = ctx.ema(p["length"])
     sig = {"above": ind.gt(ctx.c, e), "below": ind.lt(ctx.c, e)}
-    return Result(sig, lines=[_line("ema_trend", p, "", f"EMA {p['length']}", e)])
+    return Result(sig, valid=~np.isnan(e), lines=[_line("ema_trend", p, "", f"EMA {p['length']}", e)])
 
 
 def _c_supertrend(ctx: Ctx, p: dict) -> Result:
@@ -194,7 +196,7 @@ def _c_supertrend(ctx: Ctx, p: dict) -> Result:
     pd_ = ind.shift(d, 1, 0.0)
     up, dn = d == 1.0, d == -1.0
     sig = {"flip_up": up & (pd_ == -1.0), "flip_down": dn & (pd_ == 1.0), "up": up, "down": dn}
-    return Result(sig, lines=[
+    return Result(sig, valid=~np.isnan(line), lines=[
         _line("supertrend", p, "up", "Supertrend naik", np.where(up, line, np.nan)),
         _line("supertrend", p, "down", "Supertrend turun", np.where(dn, line, np.nan)),
     ])
@@ -205,7 +207,7 @@ def _c_adx(ctx: Ctx, p: dict) -> Result:
     thr = float(p["threshold"])
     sig = {"strong": ind.gt(a, thr), "weak": ind.lt(a, thr),
            "di_bull": ind.gt(pdi, mdi) & ind.gt(a, thr), "di_bear": ind.gt(mdi, pdi) & ind.gt(a, thr)}
-    return Result(sig, lines=[_line("adx", p, "adx", f"ADX {p['length']}", a, "lower"),
+    return Result(sig, valid=~np.isnan(a), lines=[_line("adx", p, "adx", f"ADX {p['length']}", a, "lower"),
                               _line("adx", p, "pdi", "+DI", pdi, "lower"),
                               _line("adx", p, "mdi", "-DI", mdi, "lower")])
 
@@ -215,12 +217,12 @@ def _c_donchian(ctx: Ctx, p: dict) -> Result:
     hi = ind.shift(ind.rolling_max(ctx.h, n))     # channel of the PREVIOUS n bars
     lo = ind.shift(ind.rolling_min(ctx.l, n))
     sig = {"break_up": ind.gt(ctx.c, hi), "break_down": ind.lt(ctx.c, lo)}
-    return Result(sig, lines=[_line("donchian_breakout", p, "upper", f"Donchian {n} atas", hi),
+    return Result(sig, valid=~np.isnan(hi), lines=[_line("donchian_breakout", p, "upper", f"Donchian {n} atas", hi),
                               _line("donchian_breakout", p, "lower", f"Donchian {n} bawah", lo)])
 
 
 def htf_series(t: np.ndarray, c: np.ndarray, timeframe: str, htf: str, length: int) -> np.ndarray:
-    """EMA on a higher timeframe from CLOSED higher-timeframe bars only, mapped back to each bar.
+    """Fallback when no higher-TF klines were loaded: resample the chart bars.
 
     A higher-timeframe bar counts once the chart bar that ends exactly at its close exists;
     until then the previous closed value is used (no partial bar, no repaint).
@@ -240,10 +242,36 @@ def htf_series(t: np.ndarray, c: np.ndarray, timeframe: str, htf: str, length: i
     return out
 
 
+def htf_align(t: np.ndarray, timeframe: str, htf_t: np.ndarray, htf_c: np.ndarray, htf: str,
+              length: int) -> np.ndarray:
+    """EMA on separately fetched, CLOSED higher-TF bars, mapped to each chart bar: a chart bar
+    closing at C sees the latest higher-TF bar whose close time is <= C (never a later one)."""
+    out = np.full(len(t), np.nan)
+    if len(htf_t) == 0:
+        return out
+    e = ind.ema(np.asarray(htf_c, dtype=float), length)
+    htf_close = np.asarray(htf_t, dtype=np.int64) + TF_SECONDS[htf]
+    j = np.searchsorted(htf_close, t + TF_SECONDS[timeframe], side="right") - 1
+    ok = j >= 0
+    out[ok] = e[j[ok]]
+    return out
+
+
+def htf_bars_needed(p: dict, timeframe: str, chart_bars: int) -> int:
+    """Higher-TF bars to fetch for an htf_ema over ``chart_bars`` chart bars (3x length warm-up)."""
+    span = -(-chart_bars * TF_SECONDS[timeframe] // TF_SECONDS[p["htf"]])
+    return int(min(1499, span + 3 * p["length"] + 2))
+
+
 def _c_htf_ema(ctx: Ctx, p: dict) -> Result:
-    e = htf_series(ctx.t, ctx.c, ctx.timeframe, p["htf"], p["length"])
+    hdf = ctx.htf.get(p["htf"])
+    if hdf is not None and len(hdf):
+        e = htf_align(ctx.t, ctx.timeframe, hdf["t"].to_numpy(dtype=np.int64), hdf["c"].to_numpy(dtype=float),
+                      p["htf"], p["length"])
+    else:
+        e = htf_series(ctx.t, ctx.c, ctx.timeframe, p["htf"], p["length"])
     sig = {"above": ind.gt(ctx.c, e), "below": ind.lt(ctx.c, e)}
-    return Result(sig, lines=[_line("htf_ema", p, "", f"EMA {p['length']} ({p['htf']})", e)])
+    return Result(sig, valid=~np.isnan(e), lines=[_line("htf_ema", p, "", f"EMA {p['length']} ({p['htf']})", e)])
 
 
 # ── momentum ─────────────────────────────────────────────────────────────
@@ -255,14 +283,14 @@ def _c_rsi(ctx: Ctx, p: dict) -> Result:
     sig = {"cross_up_lower": ind.cross_over(r, lo_a), "cross_down_upper": ind.cross_under(r, hi_a),
            "below_lower": ind.lt(r, lo), "above_upper": ind.gt(r, hi),
            "above_50": ind.gt(r, mid), "below_50": ind.lt(r, mid)}
-    return Result(sig, lines=[_line("rsi", p, "", f"RSI {p['length']}", r, "lower")])
+    return Result(sig, valid=~np.isnan(r), lines=[_line("rsi", p, "", f"RSI {p['length']}", r, "lower")])
 
 
 def _c_macd(ctx: Ctx, p: dict) -> Result:
     m, s, hist = ind.macd(ctx.c, p["fast"], p["slow"], p["signal"])
     sig = {"cross_up": ind.cross_over(m, s), "cross_down": ind.cross_under(m, s),
            "hist_pos": ind.gt(hist, 0.0), "hist_neg": ind.lt(hist, 0.0)}
-    return Result(sig, lines=[_line("macd", p, "macd", "MACD", m, "lower"),
+    return Result(sig, valid=~np.isnan(s), lines=[_line("macd", p, "macd", "MACD", m, "lower"),
                               _line("macd", p, "signal", "Signal", s, "lower"),
                               _line("macd", p, "hist", "Histogram", hist, "lower")])
 
@@ -276,7 +304,7 @@ def _c_bollinger(ctx: Ctx, p: dict) -> Result:
     sig = {"break_up": ind.cross_over(ctx.c, up), "break_down": ind.cross_under(ctx.c, lo),
            "revert_long": ind.cross_over(ctx.c, lo), "revert_short": ind.cross_under(ctx.c, up),
            "below_lower": ind.lt(ctx.c, lo), "above_upper": ind.gt(ctx.c, up)}
-    return Result(sig, lines=[_line("bollinger", p, "upper", "BB atas", up),
+    return Result(sig, valid=~np.isnan(basis), lines=[_line("bollinger", p, "upper", "BB atas", up),
                               _line("bollinger", p, "basis", "BB tengah", basis),
                               _line("bollinger", p, "lower", "BB bawah", lo)])
 
@@ -288,7 +316,7 @@ def _c_atr_filter(ctx: Ctx, p: dict) -> Result:
     avg = ind.sma(a, 50)
     sig = {"in_range": ind.gt(pct, float(p["min_pct"]) - 1e-12) & ind.lt(pct, float(p["max_pct"]) + 1e-12),
            "expanding": ind.gt(a, avg), "contracting": ind.lt(a, avg)}
-    return Result(sig, lines=[_line("atr_filter", p, "", f"ATR {p['length']} (%)", pct, "lower")])
+    return Result(sig, valid=~np.isnan(avg), lines=[_line("atr_filter", p, "", f"ATR {p['length']} (%)", pct, "lower")])
 
 
 # ── volume ───────────────────────────────────────────────────────────────
@@ -297,7 +325,7 @@ def _c_volume_spike(ctx: Ctx, p: dict) -> Result:
     avg = ind.shift(ind.sma(ctx.v, p["length"]))     # average of the previous bars
     spike = ind.gt(ctx.v, float(p["mult"]) * avg)
     sig = {"spike": spike, "spike_up": spike & (ctx.c > ctx.o), "spike_down": spike & (ctx.c < ctx.o)}
-    return Result(sig)
+    return Result(sig, valid=~np.isnan(avg))
 
 
 # ── registry ─────────────────────────────────────────────────────────────
@@ -378,14 +406,14 @@ _reg(Block(
      Signal("cross_down", "EMA cepat memotong ke bawah", "short"),
      Signal("fast_above", "EMA cepat di atas EMA lambat", "long"),
      Signal("fast_below", "EMA cepat di bawah EMA lambat", "short")),
-    ("entry", "filter"), "price", _c_ema_cross, lambda p, tf: 2 * p["slow"]))
+    ("entry", "filter"), "price", _c_ema_cross, lambda p, tf: 3 * p["slow"]))
 
 _reg(Block(
     "ema_trend", "Tren EMA", "tren",
     "Harga di atas atau di bawah EMA. Paling sering dipakai sebagai filter arah.",
     (_p_int("length", "Panjang EMA", 200, 5, 400),),
     (Signal("above", "Di atas EMA", "long"), Signal("below", "Di bawah EMA", "short")),
-    ("entry", "filter"), "price", _c_ema_trend, lambda p, tf: p["length"]))
+    ("entry", "filter"), "price", _c_ema_trend, lambda p, tf: 3 * p["length"]))
 
 _reg(Block(
     "supertrend", "Supertrend", "tren",
@@ -402,7 +430,7 @@ _reg(Block(
     (Signal("strong", "Tren kuat (ADX di atas batas)", "any"), Signal("weak", "Tren lemah (ADX di bawah batas)", "any"),
      Signal("di_bull", "Tren kuat dan +DI di atas -DI", "long"),
      Signal("di_bear", "Tren kuat dan -DI di atas +DI", "short")),
-    ("filter",), "pane", _c_adx, lambda p, tf: 4 * p["length"]))
+    ("filter",), "pane", _c_adx, lambda p, tf: 6 * p["length"]))
 
 _reg(Block(
     "donchian_breakout", "Donchian breakout", "tren",
@@ -413,8 +441,9 @@ _reg(Block(
 
 
 def _htf_warmup(p: dict, tf: str) -> int:
-    ratio = max(1, TF_SECONDS.get(p["htf"], 0) // TF_SECONDS.get(tf, 1))
-    return min(500, p["length"] * ratio + ratio)
+    """Chart warm-up for htf_ema is small: its higher-TF klines are fetched separately
+    (htf_bars_needed). Only the resampling fallback needs more, and that is warned about."""
+    return 1
 
 
 _reg(Block(
@@ -443,7 +472,7 @@ _reg(Block(
     (Signal("cross_up", "MACD memotong signal ke atas", "long"),
      Signal("cross_down", "MACD memotong signal ke bawah", "short"),
      Signal("hist_pos", "Histogram positif", "long"), Signal("hist_neg", "Histogram negatif", "short")),
-    ("entry", "filter"), "pane", _c_macd, lambda p, tf: 3 * p["slow"] + p["signal"]))
+    ("entry", "filter"), "pane", _c_macd, lambda p, tf: 3 * (p["slow"] + p["signal"])))
 
 _reg(Block(
     "bollinger", "Bollinger Bands", "volatilitas",

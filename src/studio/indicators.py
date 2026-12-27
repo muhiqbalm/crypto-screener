@@ -9,21 +9,31 @@ import numpy as np
 import pandas as pd
 
 
-def _nan_head(a: np.ndarray, n: int) -> np.ndarray:
-    a = np.asarray(a, dtype=float).copy()
-    a[: max(0, min(len(a), n))] = np.nan
-    return a
+def _seeded(x: np.ndarray, n: int, alpha: float) -> np.ndarray:
+    """Recursive average seeded with the SMA of the first ``n`` values (TradingView ta.ema /
+    ta.rma). Leading NaNs are skipped; the first value is at (first valid + n - 1)."""
+    x = np.asarray(x, dtype=float)
+    out = np.full(len(x), np.nan)
+    ok = np.flatnonzero(~np.isnan(x))
+    if n < 1 or len(ok) == 0:
+        return out
+    f = int(ok[0])
+    seed_i = f + n - 1
+    if seed_i >= len(x):
+        return out
+    seq = x[seed_i:].copy()
+    seq[0] = float(np.mean(x[f:seed_i + 1]))
+    out[seed_i:] = pd.Series(seq).ewm(alpha=alpha, adjust=False).mean().to_numpy()
+    return out
 
 
 def ema(x: np.ndarray, n: int) -> np.ndarray:
-    v = pd.Series(x, dtype=float).ewm(span=n, adjust=False).mean().to_numpy()
-    return _nan_head(v, n - 1)
+    return _seeded(x, n, 2.0 / (n + 1))
 
 
 def rma(x: np.ndarray, n: int) -> np.ndarray:
     """Wilder's moving average (TradingView ta.rma)."""
-    v = pd.Series(x, dtype=float).ewm(alpha=1.0 / n, adjust=False).mean().to_numpy()
-    return _nan_head(v, n - 1)
+    return _seeded(x, n, 1.0 / n)
 
 
 def sma(x: np.ndarray, n: int) -> np.ndarray:
@@ -57,10 +67,7 @@ def rsi(c: np.ndarray, n: int = 14) -> np.ndarray:
 
 def macd(c: np.ndarray, fast: int = 12, slow: int = 26, signal: int = 9):
     line = ema(c, fast) - ema(c, slow)
-    first = slow - 1
-    sig = np.full(len(c), np.nan)
-    if len(c) > first:
-        sig[first:] = ema(line[first:], signal)
+    sig = ema(line, signal)          # seeded from the first valid MACD value
     return line, sig, line - sig
 
 

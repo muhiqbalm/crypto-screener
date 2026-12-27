@@ -9,7 +9,9 @@ from src.studio.blocks import BLOCKS, Ctx
 from src.studio.presets import presets
 from src.studio.spec import normalize
 
-from .conftest import make_df
+from src.studio.blocks import TF_SECONDS
+
+from .conftest import make_df, make_regime_df
 
 VARIANTS = {
     "order_block": [{}, {"mitigation": "wick", "swing_len": 3, "displacement_atr": 0.0}],
@@ -28,8 +30,16 @@ VARIANTS = {
     "atr_filter": [{}, {"min_pct": 0.8, "max_pct": 2.0}],
     "volume_spike": [{}, {"length": 10, "mult": 1.5}],
 }
-N = 700
-KS = sorted(set(np.linspace(30, N - 1, 28).astype(int).tolist() + [N - 2, N - 1]))
+N = 400
+FIXTURES = [(1, False), (2, True)]          # (seed, gapped opens)
+
+
+def _htf_frames(df, tf_from: str) -> dict:
+    """Separately 'fetched' higher-TF bars covering the chart range (all closed)."""
+    out = {}
+    for h, n in (("4h", 160), ("1d", 60)):
+        out[h] = make_regime_df(n, h, seed=9, end_t=int(df["t"].iloc[-1]) // 86400 * 86400 - TF_SECONDS[h])
+    return out
 
 
 def test_every_block_has_variants():
@@ -37,38 +47,70 @@ def test_every_block_has_variants():
 
 
 @pytest.mark.parametrize("bid", sorted(BLOCKS))
-def test_block_signals_do_not_repaint(bid):
+def test_block_signals_do_not_repaint_at_any_bar(bid):
+    """Truncate at EVERY k; every signal of the block must fire somewhere on the fixtures."""
     tf = "1h"                      # 1h so htf_ema can use 4h and 1d
-    df = make_df(N, tf, seed=7)
-    full_ctx = Ctx.from_df(df, tf)
     block = BLOCKS[bid]
-    for over in VARIANTS[bid]:
-        p = {**block.defaults(), **over}
-        full = block.compute(full_ctx, p).signals
-        assert any(v.any() for v in full.values()), f"{bid} {over}: no signal at all on test data"
-        for k in KS:
-            part = block.compute(Ctx.from_df(df.iloc[:k].reset_index(drop=True), tf), p).signals
-            for sid, arr in full.items():
-                assert part[sid].dtype == bool
-                np.testing.assert_array_equal(part[sid], arr[:k], err_msg=f"{bid}.{sid} {over} repaints at k={k}")
+    fired = {s.id: 0 for s in block.signals}
+    for seed, gaps in FIXTURES:
+        df = make_regime_df(N, tf, seed=seed, gaps=gaps)
+        htf = _htf_frames(df, tf) if bid == "htf_ema" else {}
+        for htf_used in ([{}, htf] if htf else [{}]):
+            for over in VARIANTS[bid]:
+                p = {**block.defaults(), **over}
+                full = block.compute(Ctx.from_df(df, tf, htf_used), p).signals
+                for sid, arr in full.items():
+                    fired[sid] += int(arr.sum())
+                for k in range(2, N):
+                    part = block.compute(Ctx.from_df(df.iloc[:k].reset_index(drop=True), tf, htf_used), p).signals
+                    for sid, arr in full.items():
+                        assert part[sid].dtype == bool
+                        if not np.array_equal(part[sid], arr[:k]):
+                            pytest.fail(f"{bid}.{sid} {over} seed={seed} htf={bool(htf_used)} repaints at k={k}")
+    assert all(fired.values()), f"{bid}: signals that never fire on the fixtures: {[k for k, v in fired.items() if not v]}"
+
+
+PRESET_N = 1000
+PRESET_SEEDS = [(1, False), (2, True), (3, False), (4, True)]
+
+
+def _closed(trades, k):
+    return [(t.side, t.entry_i, t.exit_i, round(t.entry_price, 9), round(t.exit_price, 9), t.exit_reason)
+            for t in trades if t.exit_i < k - 1]
 
 
 @pytest.mark.parametrize("preset", presets(), ids=lambda p: p["id"])
-def test_preset_entries_and_signal_now_do_not_repaint(preset):
+def test_preset_signals_trades_and_equity_are_prefix_stable(preset):
     tf = "4h"
-    df = make_df(N, tf, seed=3)
     spec = normalize(preset["strategy"], tf)
-    full = engine.evaluate(Ctx.from_df(df, tf), spec)
-    for k in KS[::3]:
-        ev = engine.evaluate(Ctx.from_df(df.iloc[:k].reset_index(drop=True), tf), spec)
-        np.testing.assert_array_equal(ev.long_raw, full.long_raw[:k])
-        np.testing.assert_array_equal(ev.short_raw, full.short_raw[:k])
-        now = engine.signal_now(ev)
-        last = k - 1
-        if full.long_entry[last] or full.short_entry[last]:
-            assert now is not None and now["t"] == int(df["t"].iloc[last])
-        else:
-            assert now is None
+    positives = 0
+    sides = {"long": 0, "short": 0}
+    for seed, gaps in PRESET_SEEDS:
+        df = make_regime_df(PRESET_N, tf, seed=seed, gaps=gaps)
+        full = engine.evaluate(Ctx.from_df(df, tf), spec)
+        sides["long"] += int(full.long_entry.sum())
+        sides["short"] += int(full.short_entry.sum())
+        signal_ks = set((np.flatnonzero(full.long_entry | full.short_entry) + 1).tolist())
+        for k in sorted(set(range(full.start + 1, PRESET_N, 9)) | signal_ks):
+            ev = engine.evaluate(Ctx.from_df(df.iloc[:k].reset_index(drop=True), tf), spec)
+            np.testing.assert_array_equal(ev.long_raw, full.long_raw[:k])
+            np.testing.assert_array_equal(ev.short_raw, full.short_raw[:k])
+            assert _closed(ev.trades, k) == _closed(full.trades, k), f"trades differ at k={k}"
+            np.testing.assert_allclose(ev.equity[:k - 1], full.equity[:k - 1], rtol=0, atol=1e-9)
+            now = engine.signal_now(ev)
+            last = k - 1
+            if full.long_entry[last] or full.short_entry[last]:
+                positives += 1
+                assert now is not None, f"missing signal_now at k={k}"
+                assert now["side"] == ("long" if full.long_entry[last] else "short")
+                assert now["t"] == int(df["t"].iloc[last]) and now["reasons"]
+                want = len(spec["entry_" + now["side"]]) + len(spec["filters_" + now["side"]])
+                assert len(now["reasons"]) == want
+            else:
+                assert now is None
+    assert positives > 0, "no positive signal_now checked"
+    if preset["id"] == "ob_trend":
+        assert sides["long"] and sides["short"], sides
 
 
 def test_htf_ema_uses_closed_higher_bars_only():
