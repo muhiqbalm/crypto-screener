@@ -123,3 +123,35 @@ def test_htf_ema_uses_closed_higher_bars_only():
     for i in changed:
         if not np.isnan(s[i]):
             assert (t[i] + 3600) % 14400 == 0, "value changed on a bar that does not close a 4h bar"
+
+
+@pytest.mark.parametrize("bid", sorted(b for b in BLOCKS if BLOCKS[b].overlay is not None))
+def test_overlay_lines_do_not_repaint(bid):
+    """/studio/overlays: every drawn line value at bar i is the same whether the data ends at k or later."""
+    from src.studio.spec import normalize_overlays
+
+    tf = "1h"
+    df = make_regime_df(N, tf, seed=1)
+    htf = _htf_frames(df, tf) if bid == "htf_ema" else {}
+    params = {"htf": "4h", "length": 20} if bid == "htf_ema" else {}
+    blocks = normalize_overlays([{"block": bid, "params": params}], tf)
+
+    def lines_at(k: int) -> dict:
+        ctx = Ctx.from_df(df.iloc[:k].reset_index(drop=True), tf, htf)
+        body = engine.overlays_payload(ctx, blocks, "TESTUSDT", k)
+        out = {}
+        for ln in body["overlays"]["lines"]:
+            if len(ln["points"]) == 2 and ln["pane"] == "price" and ln["points"][0]["v"] == ln["points"][1]["v"]:
+                continue                                      # structure levels: drawn once confirmed
+            out[ln["id"]] = {p["t"]: p["v"] for p in ln["points"]}
+        return out
+
+    full = lines_at(N)
+    assert full or bid in ("market_structure", "liquidity_sweep", "order_block", "fvg"), f"{bid}: no lines drawn"
+    for k in range(60, N, 17):
+        for lid, pts in lines_at(k).items():
+            ref = full.get(lid, {})
+            for t, v in pts.items():
+                if v is None:
+                    continue
+                assert ref.get(t) == v, f"{bid} line {lid} repaints at k={k}, t={t}"

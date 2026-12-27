@@ -6,6 +6,8 @@ never touches orders, keys, the webhook or TRADING_* settings.
 * ``/run`` is synchronous but bounded: <= 3000 bars, 15 s, 1 concurrent run per
   user (2 in total, on a dedicated 2-thread pool so the webhook's threadpool is
   never used) and 20 runs per minute per user.
+* ``/overlays`` (indicator drawings for the Pasar chart) shares the /run limits, pool and
+  JSON-bytes path; it computes the chosen blocks only (no signals, no backtest).
 * Scans are queued as lab job ``studio_scan`` and run in the lab worker, never in
   this process.
 """
@@ -27,9 +29,9 @@ from src.lab import db as labdb
 from src.studio import store
 from src.studio.blocks import TIMEFRAMES
 from src.studio.catalog import catalog as studio_catalog
-from src.studio.engine import load_ctx, run_payload
+from src.studio.engine import load_ctx, overlays_payload, run_payload
 from src.studio.klines import Busy, SourceError, UnknownSymbol, get_source
-from src.studio.spec import SpecError, normalize
+from src.studio.spec import SpecError, normalize, normalize_overlays, overlay_spec
 
 from .lab_auth import lab_user
 from .lab_models import norm_symbol
@@ -77,6 +79,14 @@ class RunRequest(BaseModel):
     strategy: dict
 
 
+class OverlaysRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(max_length=40)
+    timeframe: Timeframe
+    bars: int = Field(1000, ge=200, le=3000)
+    blocks: list
+
+
 class ScanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     timeframe: Timeframe
@@ -86,7 +96,7 @@ class ScanRequest(BaseModel):
 
 
 _FIELD = {"symbol": "Simbol", "timeframe": "Timeframe", "bars": "Jumlah bar", "strategy": "Strategi",
-          "universe": "Universe"}
+          "universe": "Universe", "blocks": "Indikator"}
 
 
 def _err_text(e: dict) -> str:
@@ -107,6 +117,8 @@ def _err_text(e: dict) -> str:
         return f"{name} terlalu panjang."
     if t.startswith("string_"):
         return f"{name} harus berupa teks."
+    if t == "list_type":
+        return f"{name} harus berupa daftar."
     if t in ("dict_type", "model_type", "model_attributes_type"):
         return f"{name} harus berupa objek."
     if t == "literal_error":
@@ -233,6 +245,52 @@ def _do_run(tok: RunToken, symbol: str, timeframe: str, bars: int, spec: dict, d
         limiter.release(tok)
 
 
+def _do_overlays(tok: RunToken, symbol: str, timeframe: str, bars: int, blocks: list[dict],
+                 deadline: float) -> bytes:
+    try:
+        src = get_source()
+        known = _known_symbols(src)
+        if known is not None and symbol not in known:
+            raise UnknownSymbol(f"Simbol {symbol} tidak ditemukan di Binance USD-M (perp USDT yang aktif).")
+        ctx = load_ctx(src, symbol, timeframe, bars, overlay_spec(blocks), deadline)
+        if ctx.n < MIN_RUN_BARS:
+            raise SourceError(f"Data {symbol} {timeframe} terlalu sedikit ({ctx.n} bar).")
+        return json_bytes(overlays_payload(ctx, blocks, symbol, bars, deadline))
+    finally:
+        limiter.release(tok)
+
+
+async def _in_pool(tok: RunToken, fn, *args, timeout_msg: str) -> Response:
+    """Run ``fn(tok, *args, deadline)`` on the studio pool within RUN_TIMEOUT_S; map errors to HTTP."""
+    deadline = time.monotonic() + RUN_TIMEOUT_S
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(_pool, fn, tok, *args, deadline)
+    except Exception:
+        limiter.release(tok)
+        raise
+    try:
+        content = await asyncio.wait_for(fut, RUN_TIMEOUT_S)
+    except (asyncio.TimeoutError, TimeoutError):
+        raise HTTPException(504, timeout_msg)
+    except UnknownSymbol as e:
+        raise HTTPException(404, str(e))
+    except Busy as e:
+        raise HTTPException(503, str(e))
+    except SourceError as e:
+        raise HTTPException(502, str(e))
+    finally:
+        limiter.release_user(tok)            # the user may run again; the thread frees the pool slot
+    return Response(content=content, media_type="application/json")
+
+
+def _symbol(raw: str) -> str:
+    try:
+        return norm_symbol(raw)
+    except ValueError:
+        raise HTTPException(422, f"Simbol '{raw}' tidak valid. Contoh: ETHUSDT.")
+
+
 # ── routes ───────────────────────────────────────────────────────────────
 
 @router.get("/catalog")
@@ -246,32 +304,29 @@ _TIMEOUT_MSG = "Uji melewati batas 15 detik. Kurangi jumlah bar atau syarat, lal
 @router.post("/run")
 async def run(user: Team, body: Any = Body(...)) -> Response:
     req = _parse(RunRequest, body)
-    try:
-        symbol = norm_symbol(req.symbol)
-    except ValueError:
-        raise HTTPException(422, f"Simbol '{req.symbol}' tidak valid. Contoh: ETHUSDT.")
+    symbol = _symbol(req.symbol)
     spec = _spec(req.strategy, req.timeframe)
     tok = limiter.acquire(_uid(user))
-    deadline = time.monotonic() + RUN_TIMEOUT_S
-    loop = asyncio.get_running_loop()
+    return await _in_pool(tok, _do_run, symbol, req.timeframe, req.bars, spec, timeout_msg=_TIMEOUT_MSG)
+
+
+_OVERLAYS_TIMEOUT_MSG = "Indikator melewati batas 15 detik. Kurangi jumlah bar atau indikator, lalu coba lagi."
+
+
+@router.post("/overlays")
+async def overlays(user: Team, body: Any = Body(...)) -> Response:
+    """Candles + indicator drawings (lines, OB/FVG boxes, structure levels, lower panes) for the
+    chosen blocks on one symbol: the Pasar chart's indicator menu. No strategy, no backtest;
+    same auth, limits, pool and non-repainting block code as /run."""
+    req = _parse(OverlaysRequest, body)
+    symbol = _symbol(req.symbol)
     try:
-        fut = loop.run_in_executor(_pool, _do_run, tok, symbol, req.timeframe, req.bars, spec, deadline)
-    except Exception:
-        limiter.release(tok)
-        raise
-    try:
-        content = await asyncio.wait_for(fut, RUN_TIMEOUT_S)
-    except (asyncio.TimeoutError, TimeoutError):
-        raise HTTPException(504, _TIMEOUT_MSG)
-    except UnknownSymbol as e:
-        raise HTTPException(404, str(e))
-    except Busy as e:
-        raise HTTPException(503, str(e))
-    except SourceError as e:
-        raise HTTPException(502, str(e))
-    finally:
-        limiter.release_user(tok)            # the user may run again; the thread frees the pool slot
-    return Response(content=content, media_type="application/json")
+        blocks = normalize_overlays(req.blocks, req.timeframe)
+    except SpecError as e:
+        raise HTTPException(422, str(e))
+    tok = limiter.acquire(_uid(user))
+    return await _in_pool(tok, _do_overlays, symbol, req.timeframe, req.bars, blocks,
+                          timeout_msg=_OVERLAYS_TIMEOUT_MSG)
 
 
 _uni_lock = threading.Lock()

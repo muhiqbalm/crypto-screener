@@ -14,7 +14,7 @@ import numpy as np
 from . import backtest as bt
 from . import indicators as ind
 from .blocks import BLOCKS, Ctx, Result, htf_bars_needed, pkey
-from .spec import used_blocks
+from .spec import overlay_spec, used_blocks
 
 INVALID_WARN_FRAC = 0.10       # warn when a condition is undefined on > 10% of the shown bars
 
@@ -204,11 +204,16 @@ def _f(x) -> Optional[float]:
 
 
 def _overlays(ev: Evaluation) -> tuple[list[dict], list[dict]]:
-    t, ds, n = ev.ctx.t, ev.display_start, ev.ctx.n
+    return overlay_shapes(ev.ctx, ev.results, ev.display_start)
+
+
+def overlay_shapes(ctx: Ctx, results: dict[tuple, Result], ds: int) -> tuple[list[dict], list[dict]]:
+    """Lines and boxes of computed blocks, from bar ``ds`` on (the shown window)."""
+    t = ctx.t
     lines: list[dict] = []
     boxes: list[dict] = []
     seen_lines: set = set()
-    for (bid, _), res in ev.results.items():
+    for (bid, _), res in results.items():
         for ln in res.lines:
             if ln["id"] in seen_lines:
                 continue
@@ -259,14 +264,31 @@ def _trades_out(ev: Evaluation) -> tuple[list[dict], list[dict]]:
     return trades, markers
 
 
+def _candles(ctx: Ctx, ds: int) -> list[dict]:
+    t = ctx.t
+    return [{"t": int(t[i]), "o": _f(ctx.o[i]), "h": _f(ctx.h[i]), "l": _f(ctx.l[i]),
+             "c": _f(ctx.c[i]), "v": _f(ctx.v[i])} for i in range(ds, ctx.n)]
+
+
+def overlays_payload(ctx: Ctx, blocks: list[dict], symbol: str, display_bars: int,
+                     deadline: Optional[float] = None) -> dict:
+    """/studio/overlays response: candles + the drawings of the chosen indicator blocks.
+    Same block code (causal, closed bars only) as /run, but no signals, trades or backtest."""
+    results = compute_blocks(ctx, overlay_spec(blocks), deadline)
+    _check(deadline)
+    ds = max(0, ctx.n - display_bars)
+    lines, boxes = overlay_shapes(ctx, results, ds)
+    return {"symbol": symbol, "timeframe": ctx.timeframe, "candles": _candles(ctx, ds),
+            "overlays": {"lines": lines, "boxes": boxes, "markers": []}}
+
+
 def run_payload(ctx: Ctx, spec: dict, symbol: str, display_bars: int,
                 deadline: Optional[float] = None) -> dict:
     """Full /studio/run response for one symbol."""
     ev = evaluate(ctx, spec, display_bars, deadline)
     _check(deadline)
     ds, t = ev.display_start, ctx.t
-    candles = [{"t": int(t[i]), "o": _f(ctx.o[i]), "h": _f(ctx.h[i]), "l": _f(ctx.l[i]),
-                "c": _f(ctx.c[i]), "v": _f(ctx.v[i])} for i in range(ds, ctx.n)]
+    candles = _candles(ctx, ds)
     lines, boxes = _overlays(ev)
     trades, markers = _trades_out(ev)
     equity = [{"t": int(t[i]), "v": round(float(ev.equity[i]), 4)} for i in range(ds, ctx.n)]
@@ -286,4 +308,4 @@ def scan_row(ctx: Ctx, spec: dict, display_bars: int) -> dict:
                                          "max_drawdown_pct")}}
 
 
-__all__ = ["evaluate", "run_payload", "scan_row", "signal_now", "warnings", "warmup_bars", "pkey"]
+__all__ = ["evaluate", "run_payload", "overlays_payload", "overlay_shapes", "scan_row", "signal_now", "warnings", "warmup_bars", "pkey"]

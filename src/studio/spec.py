@@ -11,6 +11,7 @@ from typing import Any, Optional
 from .blocks import BLOCKS, TF_SECONDS, TIMEFRAMES
 
 MAX_CONDITIONS = 6
+MAX_OVERLAY_BLOCKS = 8
 SIDES = ("long", "short")
 SL_TYPES = ("atr", "percent", "swing")
 TP_TYPES = ("rr", "atr", "percent", "none")
@@ -202,3 +203,52 @@ def used_blocks(spec: dict) -> list[tuple[str, dict]]:
                 seen.add(key)
                 out.append((c["block"], c["params"]))
     return out
+
+
+def normalize_overlays(raw: Any, timeframe: Optional[str] = None) -> list[dict]:
+    """Validate the indicator list of /studio/overlays: ``[{block, params}]`` -> ``[{block, params}]``
+    with every param filled from the catalog defaults. Only blocks that draw something
+    (catalog ``overlay`` price/pane) are allowed; exact duplicates are dropped. Raises SpecError."""
+    if not isinstance(raw, list):
+        raise SpecError("Indikator harus berupa daftar.")
+    if len(raw) > MAX_OVERLAY_BLOCKS:
+        raise SpecError(f"Maksimal {MAX_OVERLAY_BLOCKS} indikator sekaligus.")
+    if timeframe is not None and timeframe not in TIMEFRAMES:
+        raise SpecError(f"Timeframe harus salah satu dari: {', '.join(TIMEFRAMES)}.")
+    out: list[dict] = []
+    seen: set = set()
+    for i, item in enumerate(raw):
+        where = f"Indikator #{i + 1}"
+        if not isinstance(item, dict):
+            raise SpecError(f"{where} harus berupa objek {{block, params}}.")
+        extra = set(item) - {"block", "params"}
+        if extra:
+            raise SpecError(f"{where}: kolom tidak dikenal: {', '.join(sorted(map(str, extra)))}.")
+        bid = item.get("block")
+        block = BLOCKS.get(bid) if isinstance(bid, str) else None
+        if block is None:
+            raise SpecError(f"{where}: blok '{bid}' tidak dikenal.")
+        where = f"{where} ({block.name})"
+        if block.overlay is None:
+            raise SpecError(f"{where}: blok ini tidak punya gambar di chart.")
+        params_in = item.get("params") or {}
+        if not isinstance(params_in, dict):
+            raise SpecError(f"{where}: params harus berupa objek.")
+        unknown = [k for k in params_in if block.param(k) is None]
+        if unknown:
+            raise SpecError(f"{where}: parameter tidak dikenal: {', '.join(map(str, unknown))}.")
+        params = block.defaults()
+        for k, v in params_in.items():
+            params[k] = _param_value(block, block.param(k), v, where)
+        _cross_check(block.id, params, where, timeframe)
+        key = (block.id, tuple(sorted(params.items())))
+        if key not in seen:
+            seen.add(key)
+            out.append({"block": block.id, "params": params})
+    return out
+
+
+def overlay_spec(blocks: list[dict]) -> dict:
+    """A normalised indicator list as a minimal spec, so ``used_blocks`` / warm-up / HTF
+    fetching work unchanged (no signals, no exit: nothing is backtested)."""
+    return {"entry_long": [{"block": b["block"], "params": b["params"]} for b in blocks]}
