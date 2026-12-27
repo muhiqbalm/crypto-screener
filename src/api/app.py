@@ -494,5 +494,6 @@ Configure via environment variables:
     from src.api.bot_routes import router as bot_router; app.include_router(bot_router)
     from src.api.report_routes import router as report_router, notifications_router; app.include_router(report_router); app.include_router(notifications_router)
     from src.api.ai_routes import router as ai_router; app.include_router(ai_router)
+    from src.api.studio_routes import router as studio_router; app.include_router(studio_router)
 
     return app

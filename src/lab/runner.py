@@ -309,6 +309,9 @@ def main(argv=None) -> int:
         elif job["kind"] == "ai_factor_summary":
             from .ai.job import execute as execute_ai
             execute_ai(conn, job)
+        elif job["kind"] == "studio_scan":
+            from src.studio.scan import execute as execute_studio_scan
+            execute_studio_scan(conn, job)
         else:
             raise ValueError(f"unknown job kind {job['kind']}")
         q.finish(conn, job_id, "done")
