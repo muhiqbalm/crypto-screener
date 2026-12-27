@@ -122,13 +122,54 @@ def test_run_one_concurrent_per_user_and_total_cap(client_for):
         lim.reset()
 
 
-def test_run_timeout_504_and_slot_released(client_for, fake_source, monkeypatch):
+def test_run_timeout_504_frees_the_user_slot_at_once(client_for, fake_source, monkeypatch):
     monkeypatch.setattr(studio_routes, "RUN_TIMEOUT_S", 0.2)
     fake_source.delay = 0.6
-    r = client_for("u1").post("/api/v1/studio/run", json=RUN)
+    c = client_for("u1")
+    r = c.post("/api/v1/studio/run", json=RUN)
     assert r.status_code == 504 and "15 detik" in r.json()["detail"]
+    assert studio_routes.limiter.running("u1") == 0          # not locked out while the thread finishes
+    fake_source.delay = 0.0
+    monkeypatch.setattr(studio_routes, "RUN_TIMEOUT_S", 15.0)
+    r2 = c.post("/api/v1/studio/run", json=RUN)               # right after the 504
+    assert r2.status_code == 200, r2.text
     time.sleep(0.8)
-    assert studio_routes.limiter._running["u1"] == 0
+    assert studio_routes.limiter._busy == 0
+
+
+def test_run_never_fetches_the_universe(client_for, fake_source):
+    """Symbol check uses a fresh cached universe only; without one the kline fetch decides."""
+    def boom(*a, **k):
+        raise AssertionError("universe() must not be called by /run")
+    fake_source.universe = boom
+    fake_source.cached_universe = lambda max_age_s=None: None
+    c = client_for("u1")
+    assert c.post("/api/v1/studio/run", json=RUN).status_code == 200
+    r = c.post("/api/v1/studio/run", json={**RUN, "symbol": "NOPEUSDT"})
+    assert r.status_code == 404 and "tidak ada" in r.json()["detail"]   # -1121 from the kline call
+
+
+def test_run_response_is_compact_json_bytes(client_for):
+    r = client_for("u1").post("/api/v1/studio/run", json=RUN)
+    assert r.headers["content-type"].startswith("application/json")
+    assert b'": ' not in r.content[:2000] and r.json()["stats"]["bars"] == 500
+
+
+def test_universe_served_from_cache_without_the_run_pool(client_for, fake_source):
+    calls = []
+    fake_source.universe = lambda deadline=None: calls.append(1)
+    b = client_for("u1").get("/api/v1/studio/universe?top=3").json()
+    assert len(b["symbols"]) == 3 and calls == []
+
+
+def test_universe_refresh_when_cache_missing(client_for, fake_source):
+    real = fake_source._uni
+    fake_source.cached_universe = lambda max_age_s=None: None
+    calls = []
+    fake_source.universe = lambda deadline=None: (calls.append(deadline), real())[1]
+    b = client_for("u1").get("/api/v1/studio/universe?top=2").json()
+    assert [s["symbol"] for s in b["symbols"]] == ["BTCUSDT", "ETHUSDT"]
+    assert len(calls) == 1 and calls[0] is not None             # refresh is deadline-bound
 
 
 def test_universe_top_capped(client_for):
@@ -151,7 +192,7 @@ def test_scan_create_caps_get_list_cancel(client_for):
     assert r.status_code == 429 and "2 scan" in r.json()["detail"]
 
     g = a.get(f"/api/v1/studio/scans/{sid}").json()
-    assert g["status"] == "queued" and g["progress"] == {"done": 0, "total": 0}
+    assert g["status"] == "queued" and g["progress"] == {"done": 0, "total": 0, "eta_s": None}
     assert g["results"] == [] and g["errors"] == [] and g["timeframe"] == "4h" and g["universe"] == "top50"
     assert isinstance(g["created_at"], int) and g["finished_at"] is None
     assert b.get(f"/api/v1/studio/scans/{sid}").status_code == 404          # not the owner

@@ -12,21 +12,22 @@ never touches orders, keys, the webhook or TRADING_* settings.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.lab import db as labdb
 from src.studio import store
-from src.studio.blocks import TIMEFRAMES, Ctx
+from src.studio.blocks import TIMEFRAMES
 from src.studio.catalog import catalog as studio_catalog
-from src.studio.engine import run_payload, warmup_bars
+from src.studio.engine import load_ctx, run_payload
 from src.studio.klines import Busy, SourceError, UnknownSymbol, get_source
 from src.studio.spec import SpecError, normalize
 
@@ -131,8 +132,22 @@ def _spec(raw: dict, timeframe: str) -> dict:
 
 # ── /run limits ──────────────────────────────────────────────────────────
 
+class RunToken:
+    """One admitted /run: the user's slot can be freed early (504), the pool slot only when the
+    worker thread really ends."""
+
+    def __init__(self, uid: str) -> None:
+        self.uid = uid
+        self.user_held = True
+        self.pool_held = True
+
+
 class RunLimiter:
-    """Per-user rate (sliding minute) + per-user and total concurrency, in-process."""
+    """Per-user rate (sliding minute) + per-user and total concurrency, in-process.
+
+    ``total`` counts busy pool threads (released only when the thread ends, so a slow
+    background run is never double-booked); the per-user slot is released as soon as the
+    caller gets its answer, including a 504."""
 
     def __init__(self, per_min: int = RUN_PER_MIN, per_user: int = RUN_CONCURRENT_PER_USER,
                  total: int = RUN_CONCURRENT_TOTAL) -> None:
@@ -140,8 +155,9 @@ class RunLimiter:
         self._lock = threading.Lock()
         self._hits: dict[str, deque] = defaultdict(deque)
         self._running: dict[str, int] = defaultdict(int)
+        self._busy = 0
 
-    def acquire(self, uid: str) -> None:
+    def acquire(self, uid: str) -> RunToken:
         now = time.monotonic()
         with self._lock:
             hits = self._hits[uid]
@@ -149,43 +165,72 @@ class RunLimiter:
                 hits.popleft()
             if self._running[uid] >= self.per_user:
                 raise HTTPException(429, "Uji sebelumnya masih berjalan. Tunggu sampai selesai.")
-            if sum(self._running.values()) >= self.total:
+            if self._busy >= self.total:
                 raise HTTPException(429, "Server sedang menjalankan uji lain. Coba lagi beberapa detik lagi.")
             if len(hits) >= self.per_min:
                 raise HTTPException(429, f"Maksimal {self.per_min} uji per menit. Tunggu sebentar.")
             hits.append(now)
             self._running[uid] += 1
+            self._busy += 1
+            return RunToken(uid)
 
-    def release(self, uid: str) -> None:
+    def release_user(self, tok: RunToken) -> None:
         with self._lock:
-            self._running[uid] = max(0, self._running[uid] - 1)
+            if tok.user_held:
+                tok.user_held = False
+                self._running[tok.uid] = max(0, self._running[tok.uid] - 1)
+
+    def release(self, tok: RunToken) -> None:
+        """The worker thread is done: free both slots."""
+        self.release_user(tok)
+        with self._lock:
+            if tok.pool_held:
+                tok.pool_held = False
+                self._busy = max(0, self._busy - 1)
+
+    def running(self, uid: str) -> int:
+        with self._lock:
+            return self._running[uid]
 
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
             self._running.clear()
+            self._busy = 0
 
 
 limiter = RunLimiter()
 
 
-def _do_run(uid: str, symbol: str, timeframe: str, bars: int, spec: dict, deadline: float) -> dict:
+def json_bytes(obj: Any) -> bytes:
+    """Compact JSON, built off the event loop (the API process also serves the live webhook)."""
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode()
+    except ValueError:                       # a stray NaN: fall back to the sanitising dumper
+        return (labdb.dumps(obj) or "null").encode()
+
+
+def _known_symbols(src) -> Optional[set]:
+    """Symbols from a FRESH cached universe only; None means 'let the kline fetch decide'
+    (Binance answers -1121 for an unknown symbol). Never fetches here: a 40-weight ticker call
+    must not hold up a chart while a scan is using the budget."""
+    cached = getattr(src, "cached_universe", None)
+    uni = cached() if callable(cached) else None
+    return {u["symbol"] for u in uni["symbols"]} if uni else None
+
+
+def _do_run(tok: RunToken, symbol: str, timeframe: str, bars: int, spec: dict, deadline: float) -> bytes:
     try:
         src = get_source()
-        try:
-            known = {u["symbol"] for u in src.universe()["symbols"]}
-        except Busy:
-            raise
-        except SourceError:
-            known = None                      # no universe right now: let the kline call decide
+        known = _known_symbols(src)
         if known is not None and symbol not in known:
             raise UnknownSymbol(f"Simbol {symbol} tidak ditemukan di Binance USD-M (perp USDT yang aktif).")
-        df = src.klines(symbol, timeframe, bars + min(500, warmup_bars(spec, timeframe)), deadline)
-        if df is None or len(df) < MIN_RUN_BARS:
-            raise SourceError(f"Data {symbol} {timeframe} terlalu sedikit ({0 if df is None else len(df)} bar).")
-        return run_payload(Ctx.from_df(df, timeframe), spec, symbol, bars, deadline)
+        ctx = load_ctx(src, symbol, timeframe, bars, spec, deadline)
+        if ctx.n < MIN_RUN_BARS:
+            raise SourceError(f"Data {symbol} {timeframe} terlalu sedikit ({ctx.n} bar).")
+        return json_bytes(run_payload(ctx, spec, symbol, bars, deadline))
     finally:
-        limiter.release(uid)
+        limiter.release(tok)
 
 
 # ── routes ───────────────────────────────────────────────────────────────
@@ -195,53 +240,80 @@ def get_catalog(_: Team) -> dict:
     return studio_catalog()
 
 
+_TIMEOUT_MSG = "Uji melewati batas 15 detik. Kurangi jumlah bar atau syarat, lalu coba lagi."
+
+
 @router.post("/run")
-async def run(user: Team, body: Any = Body(...)) -> dict:
+async def run(user: Team, body: Any = Body(...)) -> Response:
     req = _parse(RunRequest, body)
     try:
         symbol = norm_symbol(req.symbol)
     except ValueError:
         raise HTTPException(422, f"Simbol '{req.symbol}' tidak valid. Contoh: ETHUSDT.")
     spec = _spec(req.strategy, req.timeframe)
-    uid = _uid(user)
-    limiter.acquire(uid)
+    tok = limiter.acquire(_uid(user))
     deadline = time.monotonic() + RUN_TIMEOUT_S
     loop = asyncio.get_running_loop()
     try:
-        fut = loop.run_in_executor(_pool, _do_run, uid, symbol, req.timeframe, req.bars, spec, deadline)
+        fut = loop.run_in_executor(_pool, _do_run, tok, symbol, req.timeframe, req.bars, spec, deadline)
     except Exception:
-        limiter.release(uid)
+        limiter.release(tok)
         raise
     try:
-        return await asyncio.wait_for(fut, RUN_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        raise HTTPException(504, "Uji melewati batas 15 detik. Kurangi jumlah bar atau syarat, lalu coba lagi.")
+        content = await asyncio.wait_for(fut, RUN_TIMEOUT_S)
+    except (asyncio.TimeoutError, TimeoutError):
+        raise HTTPException(504, _TIMEOUT_MSG)
     except UnknownSymbol as e:
         raise HTTPException(404, str(e))
     except Busy as e:
         raise HTTPException(503, str(e))
     except SourceError as e:
         raise HTTPException(502, str(e))
-    except TimeoutError:
-        raise HTTPException(504, "Uji melewati batas 15 detik. Kurangi jumlah bar atau syarat, lalu coba lagi.")
+    finally:
+        limiter.release_user(tok)            # the user may run again; the thread frees the pool slot
+    return Response(content=content, media_type="application/json")
+
+
+_uni_lock = threading.Lock()
+_uni_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-universe")
+UNIVERSE_TIMEOUT_S = 12.0
+
+
+def _refresh_universe(deadline: float) -> dict:
+    src = get_source()
+    if not _uni_lock.acquire(blocking=False):          # a refresh is already running
+        stale = src.cached_universe(float("inf"))
+        if stale:
+            return stale
+        raise Busy("Daftar koin sedang dimuat. Coba lagi sebentar lagi.")
+    try:
+        return src.universe(deadline)
+    finally:
+        _uni_lock.release()
 
 
 @router.get("/universe")
 async def universe(_: Team, top: str = Query("100", max_length=6)) -> dict:
+    """Served from the 1-hour cache; only a missing/expired cache triggers one refresh at a time
+    (its own thread, deadline-bound, never the /run pool)."""
     try:
         n = int(top)
     except ValueError:
         raise HTTPException(422, "top harus bilangan bulat.")
     n = max(1, min(UNIVERSE_TOP_MAX, n))
-    loop = asyncio.get_running_loop()
-    try:
-        uni = await asyncio.wait_for(loop.run_in_executor(_pool, lambda: get_source().universe()), RUN_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        raise HTTPException(504, "Daftar koin belum bisa diambil (terlalu lama). Coba lagi.")
-    except Busy as e:
-        raise HTTPException(503, str(e))
-    except SourceError as e:
-        raise HTTPException(502, str(e))
+    uni = get_source().cached_universe()
+    if uni is None:
+        loop = asyncio.get_running_loop()
+        try:
+            uni = await asyncio.wait_for(
+                loop.run_in_executor(_uni_pool, _refresh_universe, time.monotonic() + UNIVERSE_TIMEOUT_S),
+                UNIVERSE_TIMEOUT_S + 1)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise HTTPException(504, "Daftar koin belum bisa diambil (terlalu lama). Coba lagi.")
+        except Busy as e:
+            raise HTTPException(503, str(e))
+        except SourceError as e:
+            raise HTTPException(502, str(e))
     return {"updated_at": uni["updated_at"], "symbols": uni["symbols"][:n]}
 
 
@@ -270,8 +342,10 @@ def list_scans(user: Team, conn: Conn) -> list[dict]:
 
 
 @router.get("/scans/{scan_id}")
-def get_scan(scan_id: int, user: Team, conn: Conn) -> dict:
-    return store.public(_own_scan(conn, scan_id, user))
+def get_scan(scan_id: int, user: Team, conn: Conn) -> Response:
+    # sync route: runs in the threadpool, and the bytes are built here, not on the event loop
+    return Response(content=json_bytes(store.public(_own_scan(conn, scan_id, user))),
+                    media_type="application/json")
 
 
 @router.post("/scans/{scan_id}/cancel")
