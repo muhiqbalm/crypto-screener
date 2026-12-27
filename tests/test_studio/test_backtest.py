@@ -152,3 +152,16 @@ def test_warnings_for_few_trades_and_short_sample():
     w = " ".join(p["warnings"])
     assert "minimal 30" in w or "Tidak ada trade" in w
     assert "Sampel pendek" in w
+
+
+def test_swing_stop_beyond_last_confirmed_swing_with_atr_buffer_and_fallback():
+    ex = {"sl": {"type": "swing", "value": 0.5}, "tp": {"type": "rr", "value": 2.0},
+          "opposite_signal": True, "max_bars": None}
+    atr = np.full(5, 2.0)
+    lows, highs = np.full(5, 95.0), np.full(5, 110.0)
+    sl, tp = bt._stops(1, 100.0, 2, ex, atr, lows, highs)
+    assert sl == pytest.approx(94.0) and tp == pytest.approx(112.0)       # 95 - 0.5 x 2, target 2R
+    sl, _ = bt._stops(-1, 100.0, 2, ex, atr, lows, highs)
+    assert sl == pytest.approx(111.0)
+    sl, _ = bt._stops(1, 90.0, 2, ex, atr, lows, highs)                  # swing above entry -> 1.5 ATR
+    assert sl == pytest.approx(87.0)

@@ -92,8 +92,7 @@ def evaluate(ctx: Ctx, spec: dict, display_bars: Optional[int] = None,
     d = spec["direction"]
     long_entry = long_raw & tradable & (d in ("long", "both"))
     short_entry = short_raw & tradable & (d in ("short", "both"))
-    _, pl, _, _ = ind.pivots(ctx.h, ctx.l, bt.SWING_SL_LEN)
-    ph, _, _, _ = ind.pivots(ctx.h, ctx.l, bt.SWING_SL_LEN)
+    ph, pl, _, _ = ind.pivots(ctx.h, ctx.l, bt.SWING_SL_LEN)
     trades, eq = bt.run(ctx.o, ctx.h, ctx.l, ctx.c, long_entry, short_entry, long_raw & tradable,
                         short_raw & tradable, spec["exit"], spec["costs"], ctx.atr(14),
                         ind.last_confirmed(pl), ind.last_confirmed(ph), start)
@@ -158,10 +157,11 @@ def warnings(ev: Evaluation) -> list[str]:
 # ── response building ────────────────────────────────────────────────────
 
 def _f(x) -> Optional[float]:
+    """JSON-safe float rounded to 8 significant digits (NaN/inf -> None); keeps payloads small."""
     if x is None:
         return None
     x = float(x)
-    return None if not np.isfinite(x) else x
+    return None if not np.isfinite(x) else float(f"{x:.8g}")
 
 
 def _overlays(ev: Evaluation) -> tuple[list[dict], list[dict]]:
@@ -226,8 +226,8 @@ def run_payload(ctx: Ctx, spec: dict, symbol: str, display_bars: int,
     ev = evaluate(ctx, spec, display_bars, deadline)
     _check(deadline)
     ds, t = ev.display_start, ctx.t
-    candles = [{"t": int(t[i]), "o": float(ctx.o[i]), "h": float(ctx.h[i]), "l": float(ctx.l[i]),
-                "c": float(ctx.c[i]), "v": float(ctx.v[i])} for i in range(ds, ctx.n)]
+    candles = [{"t": int(t[i]), "o": _f(ctx.o[i]), "h": _f(ctx.h[i]), "l": _f(ctx.l[i]),
+                "c": _f(ctx.c[i]), "v": _f(ctx.v[i])} for i in range(ds, ctx.n)]
     lines, boxes = _overlays(ev)
     trades, markers = _trades_out(ev)
     equity = [{"t": int(t[i]), "v": round(float(ev.equity[i]), 4)} for i in range(ds, ctx.n)]
